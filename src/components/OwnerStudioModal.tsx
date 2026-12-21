@@ -1,0 +1,274 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { BookOpen, Plus, Search, ShieldCheck, Trash2, Unlock, X } from 'lucide-react';
+import { supabase } from '../lib/supabase';
+import { CourseInfo } from '../types/app';
+
+interface OwnerUserRow {
+  id: string;
+  email: string;
+  role: 'user' | 'owner';
+  created_at: string;
+  status: 'active' | 'expired' | 'revoked' | null;
+  unlocked_at: string | null;
+  expires_at: string | null;
+  updated_at: string | null;
+}
+
+interface OwnerStudioModalProps {
+  isOpen: boolean;
+  ownerMode: boolean;
+  courses: CourseInfo[];
+  onClose: () => void;
+  onOpenCourseBuilder: (course?: CourseInfo) => void;
+  onDeleteCourse: (course: CourseInfo) => Promise<boolean>;
+}
+
+function formatCountdown(expiresAt: string | null): string {
+  if (!expiresAt) return 'No active access';
+  const remaining = new Date(expiresAt).getTime() - Date.now();
+  if (remaining <= 0) return 'Expired';
+  const totalMinutes = Math.floor(remaining / 60_000);
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  return `${days}d ${hours}h ${minutes}m`;
+}
+
+export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
+  isOpen,
+  ownerMode,
+  courses,
+  onClose,
+  onOpenCourseBuilder,
+  onDeleteCourse,
+}) => {
+  const [tab, setTab] = useState<'courses' | 'subscriptions'>('courses');
+  const [users, setUsers] = useState<OwnerUserRow[]>([]);
+  const [query, setQuery] = useState('');
+  const [error, setError] = useState('');
+  const [now, setNow] = useState(Date.now());
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setError('');
+  }, [isOpen]);
+
+  const loadUsers = async (searchQuery = '') => {
+    if (!supabase) {
+      const message = 'Supabase is not configured. Cannot search users.';
+      console.error(message);
+      setError(message);
+      return;
+    }
+    setError('');
+    const { data, error: rpcError } = await supabase.rpc('owner_search_users', {
+      p_query: searchQuery,
+    });
+    if (rpcError) {
+      console.error('owner_search_users RPC failed.', rpcError);
+      setError(`Could not search users: ${rpcError.message || 'Supabase RPC request failed.'}`);
+      return;
+    }
+    setUsers((data ?? []) as OwnerUserRow[]);
+  };
+
+  useEffect(() => {
+    if (!isOpen || tab !== 'subscriptions') return;
+    const timer = window.setTimeout(() => void loadUsers(query), 150);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, tab, query]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const interval = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(interval);
+  }, [isOpen]);
+
+  const matches = useMemo(() => {
+    const cleanQuery = query.trim().toLowerCase();
+    return users.filter((profile) =>
+      !cleanQuery || profile.email.toLowerCase().includes(cleanQuery)
+    );
+  }, [users, query]);
+
+  const unlockUser = async (profile: OwnerUserRow) => {
+    if (!supabase) {
+      setError('Supabase is not configured.');
+      return;
+    }
+    setError('');
+    const { data, error: rpcError } = await supabase.rpc('owner_unlock_subscription', {
+      p_email: profile.email,
+      p_order_id: null,
+    });
+    if (rpcError) {
+      console.error('owner_unlock_subscription RPC failed.', rpcError);
+      setError(`Could not unlock subscription: ${rpcError.message || 'Supabase RPC request failed.'}`);
+      return;
+    }
+    if (!data) {
+      const message = 'owner_unlock_subscription returned no updated subscription.';
+      console.error(message);
+      setError(message);
+      return;
+    }
+    const unlocked = data as {
+      email: string;
+      status: 'active';
+      unlocked_at: string;
+      expires_at: string;
+      updated_at: string;
+    };
+    setUsers((previous) =>
+      previous.map((user) =>
+        user.email === profile.email
+          ? {
+              ...user,
+              status: unlocked.status,
+              unlocked_at: unlocked.unlocked_at,
+              expires_at: unlocked.expires_at,
+              updated_at: unlocked.updated_at,
+            }
+          : user
+      )
+    );
+  };
+
+  if (!isOpen || !ownerMode) return null;
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Owner Studio">
+      <div className="glass-card modal-panel owner-studio-panel">
+        <div className="owner-studio-heading">
+          <div className="owner-ads-title">
+            <div className="brand-cube" style={{ width: 40, height: 40 }}>
+              <ShieldCheck size={20} />
+            </div>
+            <div>
+              <h2>Owner Studio</h2>
+              <p>Manage courses and subscription access.</p>
+            </div>
+          </div>
+          <button type="button" className="btn-glass" onClick={onClose} aria-label="Close Owner Studio">
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="owner-studio-tabs" role="tablist" aria-label="Owner Studio sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'courses'}
+            className={tab === 'courses' ? 'is-active' : ''}
+            onClick={() => setTab('courses')}
+          >
+            <BookOpen size={16} />
+            <span>Courses</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'subscriptions'}
+            className={tab === 'subscriptions' ? 'is-active' : ''}
+            onClick={() => setTab('subscriptions')}
+          >
+            <Unlock size={16} />
+            <span>Subscriptions</span>
+          </button>
+        </div>
+
+        {tab === 'courses' ? (
+          <div className="owner-studio-content">
+            <div className="owner-studio-section-heading">
+              <div>
+                <h3>Courses and lessons</h3>
+                <p>Create, edit, and delete course content.</p>
+              </div>
+              <button type="button" className="btn-primary" onClick={() => onOpenCourseBuilder()}>
+                <Plus size={16} />
+                <span>Create Course</span>
+              </button>
+            </div>
+
+            <div className="owner-course-list">
+              {courses.map((course) => (
+                <article key={course.id} className="glass-card owner-course-list-item">
+                  <div>
+                    <strong>{course.title}</strong>
+                    <p>{course.videos.length} lesson{course.videos.length === 1 ? '' : 's'}</p>
+                  </div>
+                  <div className="owner-course-list-actions">
+                    <button type="button" className="btn-glass" onClick={() => onOpenCourseBuilder(course)}>
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-glass owner-ad-delete"
+                      aria-label={`Delete ${course.title}`}
+                      onClick={async () => {
+                        if (!window.confirm(`Delete "${course.title}" and its lessons?`)) return;
+                        if (!(await onDeleteCourse(course))) {
+                          setError('Could not delete this course. Check local storage or Supabase sync.');
+                        }
+                      }}
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+            {error && <div role="alert" className="ad-form-error">{error}</div>}
+          </div>
+        ) : (
+          <div className="owner-studio-content">
+            <div className="input-wrap" style={{ marginBottom: 16 }}>
+              <Search size={18} className="input-icon" />
+              <input
+                className="glass-input"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Search Gmail address"
+                aria-label="Search Gmail address"
+              />
+            </div>
+
+            {error && <div role="alert" className="ad-form-error">{error}</div>}
+
+            <div style={{ display: 'grid', gap: 10 }}>
+              {matches.map((profile) => {
+                const active =
+                  profile.status === 'active' &&
+                  Boolean(profile.expires_at) &&
+                  new Date(profile.expires_at as string).getTime() > now;
+                return (
+                  <div key={profile.id} className="glass-card owner-course-list-item">
+                    <div>
+                      <strong>{profile.email}</strong>
+                      <p>
+                        {active
+                          ? `Active • ${formatCountdown(profile.expires_at)}`
+                          : profile.status
+                            ? profile.status
+                            : 'No subscription'}
+                      </p>
+                    </div>
+                    <button type="button" className="btn-primary" onClick={() => void unlockUser(profile)}>
+                      <Unlock size={15} />
+                      <span>Unlock</span>
+                    </button>
+                  </div>
+                );
+              })}
+              {matches.length === 0 && (
+                <p style={{ color: 'var(--text-secondary)', textAlign: 'center' }}>
+                  No matching registered Gmail users.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
