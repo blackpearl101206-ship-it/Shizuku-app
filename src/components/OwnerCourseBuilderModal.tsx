@@ -144,33 +144,45 @@ export const OwnerCourseBuilderModal: React.FC<OwnerCourseBuilderModalProps> = (
       setError('Use an image URL beginning with http:// or https://, or upload an image file.');
       return;
     }
-    if (lessons.length === 0) {
+    if (lessons.length === 0 && !course) {
       setError('Add at least one lesson with a title, valid video link, and summary.');
       return;
     }
 
-    const invalidLesson = lessons.find(
+    const invalidIndex = lessons.findIndex(
       (lesson) =>
         !lesson.title.trim() ||
         !parseCourseVideoLink(lesson.videoLink) ||
         !lesson.summary.trim()
     );
-    if (invalidLesson) {
+    if (invalidIndex !== -1) {
+      const bad = lessons[invalidIndex];
+      const missing: string[] = [];
+      if (!bad.title.trim()) missing.push('title');
+      if (!parseCourseVideoLink(bad.videoLink)) missing.push('valid YouTube or MP4/WebM/OGG video link');
+      if (!bad.summary.trim()) missing.push('summary');
       setError(
-        'Each lesson needs a title, a valid YouTube or direct video URL, and a lesson summary.'
+        `Lesson ${invalidIndex + 1} is missing a ${missing.join(', ')}.`
       );
       return;
     }
 
+    const seenLessonIds = new Set<string>();
     const videos: CourseVideo[] = lessons.map((lesson) => {
       const source = parseCourseVideoLink(lesson.videoLink)!;
       const original = lesson.existingVideo;
+      let uniqueId = lesson.id;
+      let suffix = 2;
+      while (seenLessonIds.has(uniqueId)) {
+        uniqueId = `${lesson.id}-${suffix++}`;
+      }
+      seenLessonIds.add(uniqueId);
       return {
         ...original,
-        id: lesson.id,
+        id: uniqueId,
         ...source,
         title: lesson.title.trim(),
-        instructor: original?.instructor ?? 'Course Owner',
+        instructor: original?.instructor?.trim() || 'Course Owner',
         duration: lesson.duration.trim() || original?.duration || 'Not specified',
         level: original?.level ?? 'Intermediate',
         summaryLetters: lesson.summary
@@ -315,7 +327,7 @@ export const OwnerCourseBuilderModal: React.FC<OwnerCourseBuilderModalProps> = (
             <div className="field-group">
               <label className="field-label" htmlFor="owner-course-cover-file">Upload cover image</label>
               <input id="owner-course-cover-file" type="file" accept="image/*" className="glass-input no-icon ad-file-input" onChange={handleCoverUpload} />
-              <span className="ad-form-hint">Image files up to 2 MB are saved in this browser.</span>
+              <span className="ad-form-hint">Image files up to 2 MB are cached offline and synced to Supabase.</span>
             </div>
             <div className="field-group">
               <label className="field-label" htmlFor="owner-course-cover-url">Or use an image URL</label>

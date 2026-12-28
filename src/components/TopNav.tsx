@@ -3,7 +3,6 @@ import {
   Award,
   LogOut,
   Moon,
-  Sparkles,
   Sun,
 } from 'lucide-react';
 import { PageId, RegisteredUser, ThemeMode } from '../types/app';
@@ -37,7 +36,7 @@ export const TopNav: React.FC<TopNavProps> = ({
         onClick={() => onNavigate(user ? 'selection' : 'register')}
       >
         <div className="brand-cube">
-          <Sparkles size={20} />
+          <img src="/app-logo.png" alt="App Logo" className="app-logo-img" />
         </div>
         <div>
           <div

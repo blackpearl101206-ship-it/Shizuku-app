@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDocs,
+  onSnapshot,
   writeBatch,
 } from 'firebase/firestore';
 import type { CourseInfo, CourseVideo, OwnerAd } from '../types/app';
@@ -31,6 +32,21 @@ export interface RemoteAppData {
 }
 
 const IMAGE_CHUNK_SIZE = 400_000;
+const FIREBASE_TIMEOUT_MS = 20_000;
+
+function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`${label} timed out after ${Math.round(FIREBASE_TIMEOUT_MS / 1000)}s.`);
+      error.name = 'TimeoutError';
+      reject(error);
+    }, FIREBASE_TIMEOUT_MS);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
 
 function isValidPageNumber(value: number): boolean {
   return Number.isInteger(value) && value > 0;
@@ -83,83 +99,183 @@ async function loadImageChunks(
 }
 
 export async function loadFirebaseData(): Promise<RemoteAppData | null> {
-  if (!isFirebaseConfigured) return null;
-
-  const [courseSnapshot, lessonSnapshot, adSnapshot] = await Promise.all([
-    getDocs(collection(db, 'courses')),
-    getDocs(collection(db, 'lessons')),
-    getDocs(collection(db, 'ads')),
-  ]);
-
-  const lessonsByCourse = new Map<string, Array<{ position: number; video: CourseVideo }>>();
-  for (const snapshot of lessonSnapshot.docs) {
-    const row = snapshot.data() as RemoteLessonDocument;
-    if (
-      typeof row.courseId !== 'string' ||
-      !Number.isInteger(row.position) ||
-      !isSavedVideo(row.lessonData)
-    ) {
-      throw validationError(`lesson "${snapshot.id}" contains invalid lesson data.`);
-    }
-    const lessons = lessonsByCourse.get(row.courseId) ?? [];
-    lessons.push({ position: row.position, video: row.lessonData });
-    lessonsByCourse.set(row.courseId, lessons);
+  if (!isFirebaseConfigured) {
+    console.warn(
+      'Firebase is not configured. Please check your .env file for VITE_FIREBASE_API_KEY, VITE_FIREBASE_PROJECT_ID, VITE_FIREBASE_APP_ID, etc.'
+    );
+    return null;
   }
 
-  const courses = await Promise.all(courseSnapshot.docs.map(async (snapshot) => {
-    const row = snapshot.data() as RemoteCourseDocument;
-    const courseData = row.courseData as Partial<CourseInfo> | null;
-    if (
-      !courseData ||
-      typeof courseData !== 'object' ||
-      !isValidPageNumber(row.pageNumber)
-    ) {
-      throw validationError(`course "${snapshot.id}" has invalid course data or page number.`);
-    }
-    const videos = (lessonsByCourse.get(snapshot.id) ?? [])
-      .sort((left, right) => left.position - right.position)
-      .map(({ video }) => video);
-    const coverImage =
-      typeof row.coverImageChunkCount === 'number' && row.coverImageChunkCount > 0
-        ? await loadImageChunks(
-            'courses',
-            snapshot.id,
-            'coverImage',
-            row.coverImageChunkCount
-          )
-        : courseData.coverImage;
-    const course = {
-      ...courseData,
-      id: snapshot.id,
-      pageNumber: row.pageNumber,
-      coverImage,
-      videos,
-    };
-    if (!isSavedCourse(course)) {
-      throw validationError(`course "${snapshot.id}" does not match the saved course format.`);
-    }
-    return course;
-  })).then((rows) => rows.sort((left, right) => left.pageNumber - right.pageNumber));
+  try {
+    const [courseSnapshot, lessonSnapshot, adSnapshot] = await withTimeout(
+      Promise.all([
+        getDocs(collection(db, 'courses')),
+        getDocs(collection(db, 'lessons')),
+        getDocs(collection(db, 'ads')),
+      ]),
+      'Firebase content fetch'
+    );
 
-  const ads = await Promise.all(adSnapshot.docs.map(async (snapshot) => {
-    const row = snapshot.data() as RemoteAdDocument;
-    const adData = row.adData as Partial<OwnerAd> | null;
-    if (!adData || typeof adData !== 'object') {
-      throw validationError(`ad "${snapshot.id}" does not match the saved ad format.`);
+    const lessonsByCourse = new Map<string, Array<{ position: number; video: CourseVideo }>>();
+    for (const snapshot of lessonSnapshot.docs) {
+      const row = snapshot.data() as RemoteLessonDocument;
+      if (
+        typeof row.courseId !== 'string' ||
+        !Number.isInteger(row.position) ||
+        !isSavedVideo(row.lessonData)
+      ) {
+        console.warn(`[Firebase] Skipped lesson "${snapshot.id}": Invalid lesson data or missing courseId/position.`);
+        continue;
+      }
+      const lessons = lessonsByCourse.get(row.courseId) ?? [];
+      lessons.push({ position: row.position, video: row.lessonData });
+      lessonsByCourse.set(row.courseId, lessons);
     }
-    const imageData =
-      typeof row.imageChunkCount === 'number' && row.imageChunkCount > 0
-        ? await loadImageChunks('ads', snapshot.id, 'image', row.imageChunkCount)
-        : adData.imageData;
-    const ad = { ...adData, id: snapshot.id, imageData };
-    if (!isSavedAd(ad)) {
-      throw validationError(`ad "${snapshot.id}" does not match the saved ad format.`);
-    }
-    return ad;
-  }));
 
-  if (courses.length === 0 && ads.length === 0) return null;
-  return { courses, ads };
+    const coursePromises: Array<Promise<CourseInfo | null>> = courseSnapshot.docs.map(async (snapshot) => {
+      const row = snapshot.data() as RemoteCourseDocument;
+      const courseData = row.courseData as Partial<CourseInfo> | null;
+      if (
+        !courseData ||
+        typeof courseData !== 'object' ||
+        !isValidPageNumber(row.pageNumber)
+      ) {
+        console.warn(`[Firebase] Skipped course "${snapshot.id}": Missing courseData object or valid pageNumber.`);
+        return null;
+      }
+      const videos = (lessonsByCourse.get(snapshot.id) ?? [])
+        .sort((left, right) => left.position - right.position)
+        .map(({ video }) => video);
+      let coverImage: string | undefined = courseData.coverImage;
+      if (typeof row.coverImageChunkCount === 'number' && row.coverImageChunkCount > 0) {
+        try {
+          coverImage = await withTimeout(
+            loadImageChunks(
+              'courses',
+              snapshot.id,
+              'coverImage',
+              row.coverImageChunkCount
+            ),
+            `Course image load (${snapshot.id})`
+          );
+        } catch (imgError) {
+          console.warn(`[Firebase] Failed to load cover image for course "${snapshot.id}":`, imgError);
+          coverImage = undefined;
+        }
+      }
+      const course: unknown = {
+        ...courseData,
+        id: snapshot.id,
+        pageNumber: row.pageNumber,
+        coverImage,
+        videos,
+      };
+      if (!isSavedCourse(course)) {
+        console.warn(`[Firebase] Skipped course "${snapshot.id}": Data does not match expected course schema.`, course);
+        return null;
+      }
+      return course;
+    });
+
+    const coursesRaw = await Promise.all(coursePromises);
+    const validCourses = coursesRaw.filter((course): course is CourseInfo => course !== null);
+    const courses: CourseInfo[] = validCourses.sort((left, right) => left.pageNumber - right.pageNumber);
+
+    const adPromises: Array<Promise<OwnerAd | null>> = adSnapshot.docs.map(async (snapshot) => {
+      const row = snapshot.data() as RemoteAdDocument;
+      const adData = row.adData as Partial<OwnerAd> | null;
+      if (!adData || typeof adData !== 'object') {
+        console.warn(`[Firebase] Skipped ad "${snapshot.id}": Missing adData object.`);
+        return null;
+      }
+      let imageData: string | undefined = adData.imageData;
+      if (typeof row.imageChunkCount === 'number' && row.imageChunkCount > 0) {
+        try {
+          imageData = await withTimeout(
+            loadImageChunks('ads', snapshot.id, 'image', row.imageChunkCount),
+            `Ad image load (${snapshot.id})`
+          );
+        } catch (imgError) {
+          console.warn(`[Firebase] Failed to load image for ad "${snapshot.id}":`, imgError);
+          return null;
+        }
+      }
+      const ad: unknown = { ...adData, id: snapshot.id, imageData };
+      if (!isSavedAd(ad)) {
+        console.warn(`[Firebase] Skipped ad "${snapshot.id}": Data does not match expected ad schema.`, ad);
+        return null;
+      }
+      return ad;
+    });
+
+    const adsRaw = await Promise.all(adPromises);
+    const ads: OwnerAd[] = adsRaw.filter((ad): ad is OwnerAd => ad !== null);
+
+    return { courses, ads };
+  } catch (error) {
+    console.error('Firebase read failed:', error);
+    throw error;
+  }
+}
+
+export function subscribeFirebaseData(
+  onData: (data: RemoteAppData) => void,
+  onError: (error: unknown) => void
+): () => void {
+  if (!isFirebaseConfigured) return () => undefined;
+
+  let active = true;
+  let refreshInFlight = false;
+  let pendingRefresh = false;
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const runRefresh = () => {
+    if (!active) return;
+    if (refreshInFlight) {
+      pendingRefresh = true;
+      return;
+    }
+    refreshInFlight = true;
+    void loadFirebaseData()
+      .then((data) => {
+        if (active && data) onData(data);
+      })
+      .catch((error: unknown) => {
+        if (active) onError(error);
+      })
+      .finally(() => {
+        refreshInFlight = false;
+        if (active && pendingRefresh) {
+          pendingRefresh = false;
+          runRefresh();
+        }
+      });
+  };
+
+  const scheduleRefresh = () => {
+    if (!active) return;
+    if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = undefined;
+      runRefresh();
+    }, 100);
+  };
+
+  const handleSnapshotError = (error: unknown) => {
+    if (active) onError(error);
+  };
+
+  const unsubs = [
+    onSnapshot(collection(db, 'courses'), scheduleRefresh, handleSnapshotError),
+    onSnapshot(collection(db, 'lessons'), scheduleRefresh, handleSnapshotError),
+    onSnapshot(collection(db, 'ads'), scheduleRefresh, handleSnapshotError),
+  ];
+
+  return () => {
+    active = false;
+    if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+    unsubs.forEach((unsubscribe) => unsubscribe());
+  };
 }
 
 async function commitInChunks(

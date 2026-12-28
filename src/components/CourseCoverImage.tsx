@@ -35,6 +35,8 @@ export const CourseCoverImage: React.FC<CourseCoverImageProps> = ({
       className={className}
       src={safeSrc}
       alt={alt}
+      loading="lazy"
+      decoding="async"
       onError={() => setFailedSrc(safeSrc)}
     />
   );

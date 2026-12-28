@@ -6,7 +6,6 @@ import {
   Lock,
   Mail,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react';
 interface RegisterPageProps {
   totalPageCount: number;
@@ -93,7 +92,7 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({
               margin: '0 auto 16px',
             }}
           >
-            <Sparkles size={28} />
+            <img src="/app-logo.png" alt="App Logo" className="app-logo-img" />
           </div>
 
           <div
@@ -246,8 +245,8 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({
               style={{
                 padding: '10px 14px',
                 borderRadius: '12px',
-                background: 'rgba(244, 63, 94, 0.14)',
-                color: '#f43f5e',
+                background: 'rgba(214, 122, 135, 0.14)',
+                color: 'var(--status-danger)',
                 fontSize: '0.86rem',
                 fontWeight: 600,
                 marginBottom: '16px',
@@ -305,8 +304,8 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({
             color: 'var(--text-muted)',
           }}
         >
-          <ShieldCheck size={16} style={{ color: '#10b981' }} />
-          <span>Account saved on this device; password stored as a salted hash</span>
+          <ShieldCheck size={16} style={{ color: 'var(--status-success)' }} />
+          <span>Secured with encrypted authentication &amp; session persistence</span>
         </div>
       </div>
     </section>

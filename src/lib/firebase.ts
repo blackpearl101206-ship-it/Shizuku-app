@@ -26,7 +26,7 @@ const app =
       ? firebaseConfig
       : {
           apiKey: 'not-configured',
-          authDomain: 'localhost',
+          authDomain: 'not-configured.invalid',
           projectId: 'not-configured',
           appId: 'not-configured',
         }

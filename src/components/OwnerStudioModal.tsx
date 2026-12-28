@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { BookOpen, Plus, Search, ShieldCheck, Trash2, Unlock, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, Lock, Plus, Search, ShieldCheck, Trash2, Unlock, X } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { CourseInfo } from '../types/app';
+import { OWNER_EMAIL } from '../utils/constants';
+import { getNetworkErrorMessage } from '../utils/network';
 
 interface OwnerUserRow {
   id: string;
@@ -17,28 +19,35 @@ interface OwnerUserRow {
 interface OwnerStudioModalProps {
   isOpen: boolean;
   ownerMode: boolean;
+  ownerEmail?: string | null;
+  serverClockOffsetMs: number;
   courses: CourseInfo[];
   onClose: () => void;
+  onSyncServerTime: () => Promise<number>;
   onOpenCourseBuilder: (course?: CourseInfo) => void;
   onDeleteCourse: (course: CourseInfo) => Promise<boolean>;
 }
 
-function formatCountdown(expiresAt: string | null): string {
+function formatCountdown(expiresAt: string | null, serverNowMs: number): string {
   if (!expiresAt) return 'No active access';
-  const remaining = new Date(expiresAt).getTime() - Date.now();
+  const remaining = new Date(expiresAt).getTime() - serverNowMs;
   if (remaining <= 0) return 'Expired';
-  const totalMinutes = Math.floor(remaining / 60_000);
-  const days = Math.floor(totalMinutes / 1440);
-  const hours = Math.floor((totalMinutes % 1440) / 60);
-  const minutes = totalMinutes % 60;
-  return `${days}d ${hours}h ${minutes}m`;
+  const totalSeconds = Math.floor(remaining / 1_000);
+  const days = Math.floor(totalSeconds / 86_400);
+  const hours = Math.floor((totalSeconds % 86_400) / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  const seconds = totalSeconds % 60;
+  return `${days}d ${hours}h ${minutes}m ${String(seconds).padStart(2, '0')}s`;
 }
 
 export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
   isOpen,
   ownerMode,
+  ownerEmail,
+  serverClockOffsetMs,
   courses,
   onClose,
+  onSyncServerTime,
   onOpenCourseBuilder,
   onDeleteCourse,
 }) => {
@@ -46,92 +55,162 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
   const [users, setUsers] = useState<OwnerUserRow[]>([]);
   const [query, setQuery] = useState('');
   const [error, setError] = useState('');
-  const [now, setNow] = useState(Date.now());
+  const [unlockingEmail, setUnlockingEmail] = useState<string | null>(null);
+  const [localClockTick, setLocalClockTick] = useState(() => Date.now());
+  const [localOffsetMs, setLocalOffsetMs] = useState(serverClockOffsetMs);
+  const refreshedExpiredRef = useRef<Set<string>>(new Set());
+
+  const isAuthorizedOwner =
+    ownerMode && (ownerEmail?.toLowerCase().trim() ?? '') === OWNER_EMAIL;
+
+  useEffect(() => {
+    setLocalOffsetMs(serverClockOffsetMs);
+  }, [serverClockOffsetMs]);
 
   useEffect(() => {
     if (!isOpen) return;
     setError('');
+    refreshedExpiredRef.current.clear();
   }, [isOpen]);
 
-  const loadUsers = async (searchQuery = '') => {
-    if (!supabase) {
-      const message = 'Supabase is not configured. Cannot search users.';
-      console.error(message);
-      setError(message);
-      return;
-    }
-    setError('');
-    const { data, error: rpcError } = await supabase.rpc('owner_search_users', {
-      p_query: searchQuery,
-    });
-    if (rpcError) {
-      console.error('owner_search_users RPC failed.', rpcError);
-      setError(`Could not search users: ${rpcError.message || 'Supabase RPC request failed.'}`);
-      return;
-    }
-    setUsers((data ?? []) as OwnerUserRow[]);
-  };
+  const loadUsers = useCallback(
+    async (searchQuery = '') => {
+      if (!supabase) {
+        const message = 'Supabase is not configured. Cannot search users.';
+        console.error(message);
+        setError(message);
+        return;
+      }
+      setError('');
+      try {
+        const [usersResult, syncedNow] = await Promise.all([
+          supabase.rpc('owner_search_users', { p_query: searchQuery }),
+          onSyncServerTime(),
+        ]);
+        if (syncedNow > 0) {
+          setLocalOffsetMs(syncedNow - Date.now());
+          setLocalClockTick(Date.now());
+        }
+        if (usersResult.error) {
+          console.error('owner_search_users RPC failed.', usersResult.error);
+          setError(
+            `Could not search users: ${getNetworkErrorMessage(usersResult.error, 'Supabase RPC request failed.')}`
+          );
+          return;
+        }
+        setUsers((usersResult.data ?? []) as OwnerUserRow[]);
+      } catch (err) {
+        console.error('owner_search_users request threw.', err);
+        setError(getNetworkErrorMessage(err, 'Could not search users. Please try again.'));
+      }
+    },
+    [onSyncServerTime]
+  );
 
   useEffect(() => {
     if (!isOpen || tab !== 'subscriptions') return;
     const timer = window.setTimeout(() => void loadUsers(query), 150);
     return () => window.clearTimeout(timer);
-  }, [isOpen, tab, query]);
+  }, [isOpen, tab, query, loadUsers]);
 
   useEffect(() => {
     if (!isOpen) return;
-    const interval = window.setInterval(() => setNow(Date.now()), 1000);
+    const interval = window.setInterval(() => setLocalClockTick(Date.now()), 1000);
     return () => window.clearInterval(interval);
   }, [isOpen]);
 
+  const serverNowMs = localClockTick + localOffsetMs;
+
+  // When any active subscription crosses expires_at on the client clock, re-verify with Supabase.
+  useEffect(() => {
+    if (!isOpen || tab !== 'subscriptions') return;
+    for (const profile of users) {
+      if (profile.status !== 'active' || !profile.expires_at) continue;
+      const key = `${profile.email}:${profile.expires_at}`;
+      const expiresMs = new Date(profile.expires_at).getTime();
+      if (expiresMs <= serverNowMs && !refreshedExpiredRef.current.has(key)) {
+        refreshedExpiredRef.current.add(key);
+        void loadUsers(query);
+        break;
+      }
+    }
+  }, [isOpen, tab, users, serverNowMs, loadUsers, query]);
+
   const matches = useMemo(() => {
     const cleanQuery = query.trim().toLowerCase();
-    return users.filter((profile) =>
-      !cleanQuery || profile.email.toLowerCase().includes(cleanQuery)
+    return users.filter(
+      (profile) => !cleanQuery || profile.email.toLowerCase().includes(cleanQuery)
     );
   }, [users, query]);
 
   const unlockUser = async (profile: OwnerUserRow) => {
+    if (!isAuthorizedOwner) {
+      setError(`Only ${OWNER_EMAIL} can unlock accounts.`);
+      return;
+    }
     if (!supabase) {
       setError('Supabase is not configured.');
       return;
     }
+    const expiresMs = profile.expires_at ? new Date(profile.expires_at).getTime() : 0;
+    const isCurrentlyLocked = profile.status === 'active' && expiresMs > serverNowMs;
+    if (isCurrentlyLocked || unlockingEmail) {
+      return;
+    }
+
     setError('');
-    const { data, error: rpcError } = await supabase.rpc('owner_unlock_subscription', {
-      p_email: profile.email,
-      p_order_id: null,
-    });
-    if (rpcError) {
-      console.error('owner_unlock_subscription RPC failed.', rpcError);
-      setError(`Could not unlock subscription: ${rpcError.message || 'Supabase RPC request failed.'}`);
-      return;
+    setUnlockingEmail(profile.email);
+    try {
+      const { data, error: rpcError } = await supabase.rpc('owner_unlock_subscription', {
+        p_email: profile.email,
+        p_order_id: null,
+      });
+      if (rpcError) {
+        console.error('owner_unlock_subscription RPC failed.', rpcError);
+        setError(
+          `Could not unlock subscription: ${getNetworkErrorMessage(rpcError, 'Supabase RPC request failed.')}`
+        );
+        // Re-sync from DB in case the row is already locked server-side.
+        await loadUsers(query);
+        return;
+      }
+      if (!data) {
+        const message = 'owner_unlock_subscription returned no updated subscription.';
+        console.error(message);
+        setError(message);
+        return;
+      }
+      const unlocked = data as {
+        email: string;
+        status: 'active';
+        unlocked_at: string;
+        expires_at: string;
+        updated_at: string;
+      };
+      const syncedNow = await onSyncServerTime();
+      if (syncedNow > 0) {
+        setLocalOffsetMs(syncedNow - Date.now());
+        setLocalClockTick(Date.now());
+      }
+      setUsers((previous) =>
+        previous.map((user) =>
+          user.email.toLowerCase() === profile.email.toLowerCase()
+            ? {
+                ...user,
+                status: unlocked.status,
+                unlocked_at: unlocked.unlocked_at,
+                expires_at: unlocked.expires_at,
+                updated_at: unlocked.updated_at,
+              }
+            : user
+        )
+      );
+    } catch (err) {
+      console.error('owner_unlock_subscription request threw.', err);
+      setError(getNetworkErrorMessage(err, 'Could not unlock subscription. Please try again.'));
+    } finally {
+      setUnlockingEmail(null);
     }
-    if (!data) {
-      const message = 'owner_unlock_subscription returned no updated subscription.';
-      console.error(message);
-      setError(message);
-      return;
-    }
-    const unlocked = data as {
-      email: string;
-      status: 'active';
-      unlocked_at: string;
-      expires_at: string;
-      updated_at: string;
-    };
-    setUsers((previous) =>
-      previous.map((user) =>
-        user.email === profile.email
-          ? {
-              ...user,
-              status: unlocked.status,
-              unlocked_at: unlocked.unlocked_at,
-              expires_at: unlocked.expires_at,
-              updated_at: unlocked.updated_at,
-            }
-          : user
-      )
-    );
   };
 
   if (!isOpen || !ownerMode) return null;
@@ -146,7 +225,7 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
             </div>
             <div>
               <h2>Owner Studio</h2>
-              <p>Manage courses and subscription access.</p>
+              <p>Manage courses and 30-day subscription access.</p>
             </div>
           </div>
           <button type="button" className="btn-glass" onClick={onClose} aria-label="Close Owner Studio">
@@ -237,25 +316,49 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
 
             <div style={{ display: 'grid', gap: 10 }}>
               {matches.map((profile) => {
-                const active =
-                  profile.status === 'active' &&
-                  Boolean(profile.expires_at) &&
-                  new Date(profile.expires_at as string).getTime() > now;
+                const isOwnerRow = profile.email.toLowerCase().trim() === OWNER_EMAIL;
+                const expiresMs = profile.expires_at ? new Date(profile.expires_at).getTime() : 0;
+                const isLocked = profile.status === 'active' && expiresMs > serverNowMs;
+                const isUnlocking = unlockingEmail === profile.email;
+                const isDisabled = isLocked || isUnlocking || isOwnerRow || !isAuthorizedOwner;
                 return (
                   <div key={profile.id} className="glass-card owner-course-list-item">
                     <div>
                       <strong>{profile.email}</strong>
                       <p>
-                        {active
-                          ? `Active • ${formatCountdown(profile.expires_at)}`
-                          : profile.status
-                            ? profile.status
-                            : 'No subscription'}
+                        {isOwnerRow
+                          ? 'Owner account'
+                          : isLocked
+                            ? `Locked • ${formatCountdown(profile.expires_at, serverNowMs)} remaining`
+                            : profile.status
+                              ? `${profile.status === 'active' ? 'Expired' : profile.status} • Ready to unlock`
+                              : 'No subscription'}
                       </p>
                     </div>
-                    <button type="button" className="btn-primary" onClick={() => void unlockUser(profile)}>
-                      <Unlock size={15} />
-                      <span>Unlock</span>
+                    <button
+                      type="button"
+                      className={`btn-primary owner-unlock-btn${isLocked ? ' is-locked' : ''}`}
+                      disabled={isDisabled}
+                      aria-disabled={isDisabled}
+                      title={
+                        isOwnerRow
+                          ? 'Owner account does not need unlock'
+                          : isLocked
+                            ? `Locked until ${new Date(profile.expires_at as string).toLocaleString()}`
+                            : 'Unlock for 30 days'
+                      }
+                      onClick={() => void unlockUser(profile)}
+                    >
+                      {isLocked ? <Lock size={15} /> : <Unlock size={15} />}
+                      <span>
+                        {isOwnerRow
+                          ? 'Owner'
+                          : isUnlocking
+                            ? 'Unlocking...'
+                            : isLocked
+                              ? 'Locked'
+                              : 'Unlock'}
+                      </span>
                     </button>
                   </div>
                 );

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ShieldCheck, X as XIcon } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ShieldCheck, WifiOff, X as XIcon } from 'lucide-react';
 import { TelegramButton } from './components/TelegramButton';
 import { AdBanner } from './components/AdBanner';
 import { OwnerAdsModal } from './components/OwnerAdsModal';
@@ -7,6 +7,7 @@ import { OwnerCourseBuilderModal } from './components/OwnerCourseBuilderModal';
 import { OwnerStudioModal } from './components/OwnerStudioModal';
 import { OwnerSupabaseSignInModal } from './components/OwnerSupabaseSignInModal';
 import { OwnerVideoModal } from './components/OwnerVideoModal';
+import { PremiumModal } from './components/PremiumModal';
 import { TopNav } from './components/TopNav';
 import { DEFAULT_COURSES } from './data/courses';
 import { ConclusionPage } from './pages/ConclusionPage';
@@ -26,8 +27,23 @@ import {
   UserSubscription,
 } from './types/app';
 import { getTotalPageCount, normalizeSavedCourses } from './utils/coursePages';
-import { isSavedAd, isSavedCourse } from './utils/persistedData';
+import { isSavedAd, normalizeSavedCourse } from './utils/persistedData';
+import {
+  readCachedAppContent,
+  readCachedSubscription,
+  writeCachedAppContent,
+  writeCachedSubscription,
+} from './utils/contentCache';
 import { isSupabaseConfigured, supabase, type ProfileRow } from './lib/supabase';
+import { getNetworkErrorMessage, useOnlineStatus } from './utils/network';
+import { OWNER_EMAIL } from './utils/constants';
+import {
+  clearBoundSession,
+  getBoundSession,
+  getOrCreateDeviceId,
+  getPlatformName,
+  saveBoundSession,
+} from './utils/deviceIdentity';
 
 const STORAGE_KEYS = {
   THEME: 'aetheris_theme_v1',
@@ -63,11 +79,12 @@ function loadSavedCourses(): CourseInfo[] {
 
     const savedCourses: CourseInfo[] = [];
     parsed.forEach((course, index) => {
-      if (isSavedCourse(course)) {
-        savedCourses.push(course);
+      const normalized = normalizeSavedCourse(course);
+      if (normalized) {
+        savedCourses.push(normalized);
       } else {
         console.error(
-          `Browser storage validation failed: saved course at index ${index} does not match the saved course format.`
+          `Browser storage validation failed: saved course at index ${index} could not be normalized.`
         );
       }
     });
@@ -148,8 +165,6 @@ function getPageNumber(page: PageId, courses: CourseInfo[]): number {
   return courses.find((c) => c.id === page)?.pageNumber ?? 4;
 }
 
-const OWNER_EMAIL = 'blackpearl101206@gmail.com';
-
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem(STORAGE_KEYS.THEME);
@@ -201,9 +216,19 @@ export function App() {
   const [ownerMode, setOwnerMode] = useState<boolean>(false);
   const [isOwnerStudioOpen, setIsOwnerStudioOpen] = useState<boolean>(false);
   const [isOwnerSignInOpen, setIsOwnerSignInOpen] = useState<boolean>(false);
+  const [isPremiumModalOpen, setIsPremiumModalOpen] = useState<boolean>(false);
   const [subscription, setSubscription] = useState<UserSubscription | null>(null);
-  const [accessNow, setAccessNow] = useState(Date.now());
+  const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(0);
+  const serverClockOffsetRef = useRef<number>(0);
+  const cachedContentUpdatedAtRef = useRef<string | null>(null);
+  const [accessNow, setAccessNow] = useState<number>(() => Date.now());
   const [ownerError, setOwnerError] = useState('');
+  const [isAuthHydrated, setIsAuthHydrated] = useState<boolean>(
+    () => !isSupabaseConfigured || !supabase
+  );
+  const [loadingFinished, setLoadingFinished] = useState<boolean>(false);
+  const [deviceId, setDeviceId] = useState<string | null>(null);
+  const isOnline = useOnlineStatus();
 
   // Always start on Page 1 (Loading animation page)
   const [currentPage, setCurrentPage] = useState<PageId>('loading');
@@ -216,44 +241,151 @@ export function App() {
     [deletedCourseIds, deletedVideoKeys, ownerVideos, savedCourses]
   );
 
+  const syncServerTime = useCallback(async (): Promise<number> => {
+    if (!supabase) return 0;
+    try {
+      const { data, error } = await supabase.rpc('get_server_time');
+      if (error || typeof data !== 'string') {
+        return 0;
+      }
+      const serverMs = new Date(data).getTime();
+      if (!Number.isFinite(serverMs)) return 0;
+      const offset = serverMs - Date.now();
+      serverClockOffsetRef.current = offset;
+      setServerClockOffsetMs(offset);
+      setAccessNow(serverMs);
+      return serverMs;
+    } catch {
+      return 0;
+    }
+  }, []);
+
   useEffect(() => {
-    if (!supabase) return;
+    if (!supabase) {
+      setIsAuthHydrated(true);
+      return;
+    }
     const supabaseClient = supabase;
     let active = true;
 
+    const toRegisteredUser = (sessionUser: {
+      email?: string | null;
+      user_metadata?: { full_name?: string };
+      created_at?: string;
+    }): RegisteredUser => ({
+      gmail: sessionUser.email?.toLowerCase().trim() ?? '',
+      displayName:
+        sessionUser.user_metadata?.full_name ||
+        sessionUser.email?.split('@')[0] ||
+        'Learner',
+      registeredAt: sessionUser.created_at ?? new Date().toISOString(),
+    });
+
     const hydrateSession = async () => {
-      const { data, error } = await supabaseClient.auth.getSession();
-      if (!active) return;
-      if (error) {
-        console.error('Supabase session hydration failed.', error);
-        setUser(null);
-        setSubscription(null);
-        setOwnerMode(false);
-        setIsOwnerStudioOpen(false);
-        return;
+      try {
+        const [resolvedDeviceId] = await Promise.all([
+          getOrCreateDeviceId(),
+          syncServerTime(),
+        ]);
+        if (!active) return;
+        setDeviceId(resolvedDeviceId);
+
+        let { data, error } = await supabaseClient.auth.getSession();
+        if (!active) return;
+        if (error) {
+          console.error('Supabase session hydration failed.', error);
+        }
+
+        let session = data?.session ?? null;
+
+        // If default WebView/browser session is missing, attempt device-bound auto-login restore.
+        if (!session) {
+          const bound = await getBoundSession();
+          if (!active) return;
+          if (bound && bound.deviceId === resolvedDeviceId) {
+            try {
+              const restored = bound.accessToken
+                ? await supabaseClient.auth.setSession({
+                    access_token: bound.accessToken,
+                    refresh_token: bound.refreshToken,
+                  })
+                : await supabaseClient.auth.refreshSession({
+                    refresh_token: bound.refreshToken,
+                  });
+
+              if (restored.error || !restored.data.session) {
+                const refreshed = await supabaseClient.auth.refreshSession({
+                  refresh_token: bound.refreshToken,
+                });
+                if (!refreshed.error && refreshed.data.session) {
+                  session = refreshed.data.session;
+                } else {
+                  console.warn('Bound auto-login session could not be refreshed; clearing stored token.');
+                  await clearBoundSession();
+                }
+              } else {
+                session = restored.data.session;
+              }
+            } catch (restoreError) {
+              console.warn('Device-bound session restore failed.', restoreError);
+              await clearBoundSession();
+            }
+          }
+        }
+
+        if (!active) return;
+
+        if (!session?.user) {
+          setUser(null);
+          setSubscription(null);
+          setOwnerMode(false);
+          setIsOwnerStudioOpen(false);
+          return;
+        }
+
+        const cleanEmail = session.user.email?.toLowerCase().trim() ?? '';
+        setUser(toRegisteredUser(session.user));
+
+        // Keep durable bound session fresh with latest rotated token.
+        if (session.refresh_token && cleanEmail) {
+          void saveBoundSession({
+            deviceId: resolvedDeviceId,
+            userId: session.user.id,
+            email: cleanEmail,
+            accessToken: session.access_token,
+            refreshToken: session.refresh_token,
+          });
+          // Verify/update device binding timestamp in Supabase (best-effort).
+          void supabaseClient
+            .rpc('get_my_device_binding', { p_device_id: resolvedDeviceId })
+            .then(({ data: bindingData, error: bindingError }) => {
+              if (!bindingError && !bindingData) {
+                void supabaseClient.rpc('bind_device_account', {
+                  p_device_id: resolvedDeviceId,
+                  p_platform: getPlatformName(),
+                });
+              }
+            });
+        }
+      } catch (hydrateError) {
+        console.error('Auth/device hydration failed.', hydrateError);
+        if (active) {
+          setUser(null);
+          setSubscription(null);
+          setOwnerMode(false);
+          setIsOwnerStudioOpen(false);
+        }
+      } finally {
+        if (active) {
+          setIsAuthHydrated(true);
+        }
       }
-      const sessionUser = data.session?.user ?? null;
-      if (!sessionUser) {
-        setUser(null);
-        setSubscription(null);
-        setOwnerMode(false);
-        setIsOwnerStudioOpen(false);
-        return;
-      }
-      setUser({
-        gmail: sessionUser.email?.toLowerCase().trim() ?? '',
-        displayName:
-          sessionUser.user_metadata?.full_name ||
-          sessionUser.email?.split('@')[0] ||
-          'Learner',
-        registeredAt: sessionUser.created_at ?? new Date().toISOString(),
-      });
     };
 
     void hydrateSession();
     const {
       data: { subscription: authSubscription },
-    } = supabaseClient.auth.onAuthStateChange((_event, session) => {
+    } = supabaseClient.auth.onAuthStateChange((event, session) => {
       if (!active) return;
       const sessionUser = session?.user ?? null;
       if (!sessionUser) {
@@ -261,30 +393,78 @@ export function App() {
         setSubscription(null);
         setOwnerMode(false);
         setIsOwnerStudioOpen(false);
-        setCurrentPage('register');
+        if (event === 'SIGNED_OUT') {
+          setCurrentPage('register');
+        }
         return;
       }
-      setUser({
-        gmail: sessionUser.email?.toLowerCase().trim() ?? '',
-        displayName:
-          sessionUser.user_metadata?.full_name ||
-          sessionUser.email?.split('@')[0] ||
-          'Learner',
-        registeredAt: sessionUser.created_at ?? new Date().toISOString(),
-      });
+      setUser(toRegisteredUser(sessionUser));
+      if (
+        (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') &&
+        session?.refresh_token
+      ) {
+        const cleanEmail = sessionUser.email?.toLowerCase().trim() ?? '';
+        if (cleanEmail) {
+          void getOrCreateDeviceId().then((resolvedId) => {
+            if (!active) return;
+            setDeviceId(resolvedId);
+            void saveBoundSession({
+              deviceId: resolvedId,
+              userId: sessionUser.id,
+              email: cleanEmail,
+              accessToken: session.access_token,
+              refreshToken: session.refresh_token,
+            });
+          });
+        }
+      }
     });
 
     return () => {
       active = false;
       authSubscription.unsubscribe();
     };
-  }, []);
+  }, [syncServerTime]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem(STORAGE_KEYS.THEME, theme);
   }, [theme]);
 
+  // Hydrate cached courses & ads asynchronously from IndexedDB (larger quota & non-blocking).
+  useEffect(() => {
+    let active = true;
+    void readCachedAppContent().then((cached) => {
+      if (!active || !cached) return;
+      cachedContentUpdatedAtRef.current = cached.updatedAt ?? null;
+      if (cached.courses.length > 0) {
+        const normalized = normalizeSavedCourses(
+          cached.courses
+            .map(normalizeSavedCourse)
+            .filter((course): course is CourseInfo => course !== null)
+        );
+        if (normalized.length > 0) {
+          setSavedCourses((current) =>
+            mergeSavedCourses(normalized, current, false)
+          );
+        }
+      }
+      if (cached.ads.length > 0) {
+        const validAds = cached.ads.filter(isSavedAd);
+        if (validAds.length > 0) {
+          setOwnerAds((current) => mergeSavedAds(validAds, current));
+        }
+      }
+      if (Array.isArray(cached.deletedCourseIds)) {
+        setDeletedCourseIds(cached.deletedCourseIds);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // App is strictly linked to Supabase only (app_content is the single source of truth).
   useEffect(() => {
     if (!user || !supabase) {
       setSubscription(null);
@@ -295,135 +475,266 @@ export function App() {
     let active = true;
     const supabaseClient = supabase;
     const loadSupabaseAccess = async () => {
-      const { data: sessionData, error: sessionError } =
-        await supabaseClient.auth.getSession();
-      if (sessionError) {
-        console.error('Supabase session lookup failed while loading profile.', sessionError);
-      }
-      const authUser = sessionData.session?.user ?? null;
-      if (!authUser) {
-        if (active) {
-          setSubscription(null);
-          setOwnerMode(false);
+      try {
+        const { data: sessionData, error: sessionError } =
+          await supabaseClient.auth.getSession();
+        if (sessionError) {
+          console.error('Supabase session lookup failed while loading profile.', sessionError);
+          if (active) {
+            setSubscription(null);
+            setOwnerMode(false);
+          }
+          return;
         }
-        return;
-      }
+        const authUser = sessionData.session?.user ?? null;
+        if (!authUser) {
+          if (active) {
+            setSubscription(null);
+            setOwnerMode(false);
+          }
+          return;
+        }
 
-      const { data: existingProfile, error: profileError } = await supabaseClient
-        .from('profiles')
-        .select('id,email,role,created_at')
-        .eq('id', authUser.id)
-        .maybeSingle();
+        // Stale-while-revalidate: immediately paint cached subscription so paid users
+        // never see a flash of "Locked" courses while network verification completes.
+        void readCachedSubscription(authUser.id).then((cachedSub) => {
+          if (!active || !cachedSub) return;
+          setSubscription((prev) => prev ?? cachedSub);
+        });
 
-      if (profileError) {
-        console.error('Supabase profiles read failed.', profileError);
-        if (active) {
-          setSubscription(null);
+        // Parallelize profile, owner RPC, subscription row (needed columns only),
+        // active subscription RPC, and server time into a SINGLE round trip.
+        const [
+          profileResult,
+          ownerRpcResult,
+          subscriptionResult,
+          activeRpcResult,
+        ] = await Promise.all([
+          supabaseClient
+            .from('profiles')
+            .select('id,email,role,created_at')
+            .eq('id', authUser.id)
+            .maybeSingle(),
+          supabaseClient.rpc('is_owner_user'),
+          supabaseClient
+            .from('user_subscriptions')
+            .select('id,user_id,email,status,unlocked_at,expires_at,unlocked_by,order_id,updated_at')
+            .eq('user_id', authUser.id)
+            .maybeSingle(),
+          supabaseClient.rpc('has_active_subscription'),
+        ]);
+
+        if (!active) return;
+
+        if (profileResult.error) {
+          console.error('Supabase profiles read failed.', profileResult.error);
           setOwnerError(
-            `Owner profile could not be loaded: ${profileError.message || 'Supabase profile request failed.'}`
+            `Owner profile could not be loaded: ${getNetworkErrorMessage(profileResult.error, 'Supabase profile request failed.')}`
           );
           setOwnerMode(false);
+        } else {
+          const profileData = profileResult.data as ProfileRow | null;
+          const sessionEmail = authUser.email?.toLowerCase().trim();
+          if (ownerRpcResult.error) {
+            console.error('Supabase owner check failed.', ownerRpcResult.error);
+            setOwnerError(
+              `Owner check failed: ${getNetworkErrorMessage(ownerRpcResult.error, 'Owner check request failed.')}`
+            );
+            setOwnerMode(false);
+          } else if (
+            sessionEmail === OWNER_EMAIL &&
+            profileData?.role === 'owner' &&
+            ownerRpcResult.data === true
+          ) {
+            setOwnerError('');
+          } else {
+            setOwnerMode(false);
+          }
         }
-        return;
-      }
 
-      if (!active) return;
-      const profileData = existingProfile as ProfileRow | null;
-      const sessionEmail = authUser.email?.toLowerCase().trim();
-      const { data: ownerRpc, error: ownerRpcError } =
-        await supabaseClient.rpc('is_owner_user');
-      if (ownerRpcError) {
-        console.error('Supabase owner check failed.', ownerRpcError);
-        setOwnerError(`Owner check failed: ${ownerRpcError.message}`);
-        setOwnerMode(false);
-      } else if (
-        sessionEmail === OWNER_EMAIL &&
-        profileData?.role === 'owner' &&
-        ownerRpc === true
-      ) {
-        setOwnerError('');
-      } else {
-        setOwnerMode(false);
-      }
-
-      const { data: subscriptionData, error: subscriptionError } = await supabaseClient
-        .from('user_subscriptions')
-        .select('*')
-        .eq('user_id', authUser.id)
-        .maybeSingle();
-      if (subscriptionError) {
-        console.error('Supabase subscription read failed.', subscriptionError);
-      }
-      const { data: hasActiveRpc, error: activeRpcError } =
-        await supabaseClient.rpc('has_active_subscription');
-      if (activeRpcError) {
-        console.error('Supabase active subscription check failed.', activeRpcError);
-        if (active) setSubscription(null);
-      } else if (hasActiveRpc === true) {
-        if (active) setSubscription((subscriptionData as UserSubscription | null) ?? null);
-      } else {
-        if (active) setSubscription(null);
+        if (subscriptionResult.error) {
+          console.error('Supabase subscription read failed.', subscriptionResult.error);
+        }
+        if (activeRpcResult.error) {
+          console.error('Supabase active subscription check failed.', activeRpcResult.error);
+          setSubscription(null);
+          void writeCachedSubscription(null);
+        } else if (activeRpcResult.data === true) {
+          const sub = (subscriptionResult.data as UserSubscription | null) ?? null;
+          setSubscription(sub);
+          void writeCachedSubscription(sub);
+        } else {
+          setSubscription(null);
+          void writeCachedSubscription(null);
+        }
+      } catch (error) {
+        console.error('Supabase access check failed.', error);
+        if (active) {
+          setSubscription(null);
+          setOwnerMode(false);
+        }
       }
     };
 
     void loadSupabaseAccess();
-    const interval = window.setInterval(() => setAccessNow(Date.now()), 1_000);
+    const interval = window.setInterval(
+      () => setAccessNow(Date.now() + serverClockOffsetRef.current),
+      1_000
+    );
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void syncServerTime();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       active = false;
       window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [user]);
+  }, [user, syncServerTime]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.OWNER_VIDEOS, JSON.stringify(ownerVideos));
+    try {
+      localStorage.setItem(STORAGE_KEYS.OWNER_VIDEOS, JSON.stringify(ownerVideos));
+    } catch {
+      // Ignore quota errors on localStorage mirror.
+    }
   }, [ownerVideos]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.OWNER_COURSES, JSON.stringify(savedCourses));
-    } catch (error) {
-      console.error('Browser storage failed while saving courses.', error);
-    }
-  }, [savedCourses]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.OWNER_ADS, JSON.stringify(ownerAds));
-    } catch (error) {
-      console.error('Browser storage failed while saving ads.', error);
-    }
-  }, [ownerAds]);
+    void writeCachedAppContent({
+      courses: savedCourses,
+      ads: ownerAds,
+      deletedCourseIds,
+      updatedAt: cachedContentUpdatedAtRef.current,
+    });
+  }, [savedCourses, ownerAds, deletedCourseIds]);
 
   useEffect(() => {
     let active = true;
-    if (!supabase) return;
+    if (!isSupabaseConfigured || !supabase || !user) return;
+    const supabaseClient = supabase;
 
-    void supabase
-      .from('app_content')
-      .select('courses,ads,deleted_course_ids')
-      .eq('id', 'main')
-      .maybeSingle()
-      .then(({ data, error }) => {
+    const applyRemoteContent = (data: {
+      courses?: unknown;
+      ads?: unknown;
+      deleted_course_ids?: unknown;
+      updated_at?: string | null;
+    } | null) => {
+      if (!active || !data) return;
+      if (typeof data.updated_at === 'string') {
+        cachedContentUpdatedAtRef.current = data.updated_at;
+      }
+      if (Array.isArray(data.courses)) {
+        const remoteCourses = normalizeSavedCourses(
+          data.courses
+            .map(normalizeSavedCourse)
+            .filter((course): course is CourseInfo => course !== null)
+        );
+        setSavedCourses((localCourses) => {
+          const next = mergeSavedCourses(remoteCourses, localCourses, false);
+          try {
+            localStorage.setItem(STORAGE_KEYS.OWNER_COURSES, JSON.stringify(next));
+          } catch {
+            // IndexedDB handles larger payloads (>5 MB base64 covers).
+          }
+          return next;
+        });
+      }
+      if (Array.isArray(data.ads)) {
+        const remoteAds = data.ads.filter(isSavedAd);
+        setOwnerAds((localAds) => {
+          const next = mergeSavedAds(remoteAds, localAds);
+          try {
+            localStorage.setItem(STORAGE_KEYS.OWNER_ADS, JSON.stringify(next));
+          } catch {
+            // IndexedDB handles larger ad image payloads.
+          }
+          return next;
+        });
+      }
+      if (Array.isArray(data.deleted_course_ids)) {
+        setDeletedCourseIds(data.deleted_course_ids as CourseKey[]);
+      }
+    };
+
+    const fetchFullAppContent = () => {
+      void supabaseClient
+        .from('app_content')
+        .select('courses,ads,deleted_course_ids,updated_at')
+        .eq('id', 'main')
+        .maybeSingle()
+        .then(({ data, error }) => {
+          if (!active) return;
+          if (error) {
+            console.error('Supabase app_content read failed; using local cache.', error);
+            return;
+          }
+          applyRemoteContent(data);
+        });
+    };
+
+    // Stale-while-revalidate: check lightweight metadata (~80 bytes) first so we
+    // skip re-downloading the ~684 KB courses+ads blob when nothing has changed.
+    const loadAppContent = async () => {
+      try {
+        const cached = await readCachedAppContent();
         if (!active) return;
-        if (error) {
-          console.error('Supabase app_content read failed; using local fallback.', error);
-          return;
+        const knownUpdatedAt = cached?.updatedAt ?? cachedContentUpdatedAtRef.current;
+        const hasWarmCache = Boolean(cached && cached.courses.length > 0);
+
+        if (hasWarmCache && knownUpdatedAt) {
+          const { data: metaData, error: metaError } = await supabaseClient.rpc(
+            'get_app_content_meta',
+            { p_id: 'main' }
+          );
+          if (!active) return;
+          const metaRow = Array.isArray(metaData) ? metaData[0] : metaData;
+          if (
+            !metaError &&
+            metaRow &&
+            typeof metaRow.updated_at === 'string' &&
+            new Date(metaRow.updated_at).getTime() === new Date(knownUpdatedAt).getTime()
+          ) {
+            cachedContentUpdatedAtRef.current = metaRow.updated_at;
+            return;
+          }
         }
-        if (!data) {
-          return;
+      } catch {
+        // Fall through to full fetch.
+      }
+      fetchFullAppContent();
+    };
+
+    void loadAppContent();
+
+    const channel = supabaseClient
+      .channel('app_content_main')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'app_content', filter: 'id=eq.main' },
+        (payload) => {
+          if (!active) return;
+          if (payload.new && typeof payload.new === 'object') {
+            applyRemoteContent(payload.new as {
+              courses?: unknown;
+              ads?: unknown;
+              deleted_course_ids?: unknown;
+              updated_at?: string | null;
+            });
+          } else {
+            fetchFullAppContent();
+          }
         }
-        const remoteCourses = Array.isArray(data.courses) ? data.courses as CourseInfo[] : [];
-        setSavedCourses((localCourses) => mergeSavedCourses(remoteCourses, localCourses, false));
-        if (Array.isArray(data.ads)) setOwnerAds((localAds) => mergeSavedAds(data.ads as OwnerAd[], localAds));
-        if (Array.isArray(data.deleted_course_ids)) {
-          setDeletedCourseIds(data.deleted_course_ids as CourseKey[]);
-        }
-      });
+      )
+      .subscribe();
 
     return () => {
       active = false;
+      void supabaseClient.removeChannel(channel);
     };
-  }, []);
+  }, [user]);
 
   useEffect(() => {
     localStorage.setItem(
@@ -451,83 +762,127 @@ export function App() {
   }, []);
 
   const handleLoadingComplete = useCallback(() => {
-    setCurrentPage((prev) => (prev === 'loading' ? 'register' : prev));
+    setLoadingFinished(true);
   }, []);
 
+  useEffect(() => {
+    if (currentPage !== 'loading' || !loadingFinished || !isAuthHydrated) return;
+    setCurrentPage(user ? 'selection' : 'register');
+  }, [currentPage, loadingFinished, isAuthHydrated, user]);
+
   const handleRegister = useCallback(async (gmail: string, password: string, fullName: string) => {
+    if (!isSupabaseConfigured || !supabase) {
+      return 'Authentication service is not configured. Please contact the app administrator.';
+    }
     try {
-      if (isSupabaseConfigured && supabase) {
-        const { data, error } = await supabase.auth.signUp({
-          email: gmail,
-          password,
-          options: {
-            data: {
-              full_name: fullName,
-            },
+      const { data, error } = await supabase.auth.signUp({
+        email: gmail,
+        password,
+        options: {
+          data: {
+            full_name: fullName,
           },
-        });
-        if (error) {
-          console.error('Supabase registration failed.', error);
-          return error.message || 'Could not register this account in Supabase.';
-        }
-        if (!data.user) {
-          console.error('Supabase registration returned no auth user.');
-          return 'Registration could not be completed. Please try again.';
-        }
+        },
+      });
+      if (error) {
+        console.error('Supabase registration failed.', error);
+        return getNetworkErrorMessage(error, 'Could not register this account in Supabase.');
+      }
+      if (!data.user) {
+        console.error('Supabase registration returned no auth user.');
+        return 'Registration could not be completed. Please try again.';
       }
       setUser(null);
       return null;
     } catch (error) {
       console.error('Account registration failed.', error);
-      return 'Could not complete Supabase registration. Please try again.';
+      return getNetworkErrorMessage(error, 'Could not complete registration. Please try again.');
     }
   }, []);
 
   const handleLogin = useCallback(async (gmail: string, password: string) => {
+    if (!isSupabaseConfigured || !supabase) {
+      return 'Authentication service is not configured. Please contact the app administrator.';
+    }
     try {
       setSubscription(null);
       setOwnerMode(false);
       setIsOwnerStudioOpen(false);
-      if (isSupabaseConfigured && supabase) {
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: gmail,
-          password,
-        });
-        if (error) {
-          console.error('Supabase login failed.', error);
-          return error.message || 'Could not sign in to Supabase.';
-        }
-        if (!data.session || !data.user) {
-          return 'Supabase did not create a valid session. Please try again.';
-        }
-        setUser({
-          gmail: data.user.email?.toLowerCase().trim() ?? gmail,
-          displayName:
-            data.user.user_metadata?.full_name ||
-            gmail.split('@')[0],
-          registeredAt: data.user.created_at ?? new Date().toISOString(),
-        });
-      } else {
-        setUser({
-          gmail,
-          displayName: gmail.split('@')[0],
-          registeredAt: new Date().toISOString(),
-        });
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: gmail,
+        password,
+      });
+      if (error) {
+        console.error('Supabase login failed.', error);
+        return getNetworkErrorMessage(error, 'Could not sign in to Supabase.');
       }
+      if (!data.session || !data.user) {
+        return 'Supabase did not create a valid session. Please try again.';
+      }
+      const cleanEmail = data.user.email?.toLowerCase().trim() ?? gmail.toLowerCase().trim();
+      setUser({
+        gmail: cleanEmail,
+        displayName:
+          data.user.user_metadata?.full_name ||
+          cleanEmail.split('@')[0],
+        registeredAt: data.user.created_at ?? new Date().toISOString(),
+      });
+
+      // Bind this device + account in durable storage and Supabase for auto-login.
+      try {
+        const resolvedDeviceId = deviceId ?? (await getOrCreateDeviceId());
+        setDeviceId(resolvedDeviceId);
+        if (data.session.refresh_token) {
+          await saveBoundSession({
+            deviceId: resolvedDeviceId,
+            userId: data.user.id,
+            email: cleanEmail,
+            accessToken: data.session.access_token,
+            refreshToken: data.session.refresh_token,
+          });
+        }
+        const { error: bindError } = await supabase.rpc('bind_device_account', {
+          p_device_id: resolvedDeviceId,
+          p_platform: getPlatformName(),
+        });
+        if (bindError) {
+          console.warn('Supabase device binding skipped or failed.', bindError);
+        }
+      } catch (bindException) {
+        console.warn('Could not persist device binding.', bindException);
+      }
+
+      void syncServerTime();
       setCurrentPage('selection');
       return null;
     } catch (error) {
       console.error('Account login failed.', error);
-      return 'Could not sign in with Supabase. Please try again.';
+      return getNetworkErrorMessage(error, 'Could not sign in with Supabase. Please try again.');
     }
-  }, []);
+  }, [deviceId, syncServerTime]);
 
   const handleLogout = useCallback(() => {
-    if (supabase) {
-      void supabase.auth.signOut().catch((error) => {
-        console.error('Supabase sign-out failed.', error);
-      });
-    }
+    const activeDeviceId = deviceId;
+    void (async () => {
+      try {
+        if (supabase && activeDeviceId) {
+          await supabase.rpc('unbind_device_account', {
+            p_device_id: activeDeviceId,
+          });
+        }
+      } catch (unbindError) {
+        console.warn('Could not unbind device on sign-out.', unbindError);
+      } finally {
+        await clearBoundSession();
+        if (supabase) {
+          try {
+            await supabase.auth.signOut();
+          } catch (error) {
+            console.error('Supabase sign-out failed.', error);
+          }
+        }
+      }
+    })();
     setUser(null);
     setOwnerMode(false);
     setSubscription(null);
@@ -535,8 +890,9 @@ export function App() {
     setIsAdManagerOpen(false);
     setIsCourseBuilderOpen(false);
     setIsOwnerStudioOpen(false);
+    setIsPremiumModalOpen(false);
     setCurrentPage('register');
-  }, []);
+  }, [deviceId]);
 
   const handleRequestOwnerToggle = useCallback(async () => {
     if (ownerMode) {
@@ -554,11 +910,21 @@ export function App() {
       return;
     }
 
-    const { data: sessionData, error: sessionError } =
-      await supabase.auth.getSession();
-    if (sessionError) {
-      console.error('Supabase session lookup failed before opening Owner Mode.', sessionError);
-      setOwnerError(`Supabase session check failed: ${sessionError.message}`);
+    let sessionData;
+    try {
+      const sessionResult = await supabase.auth.getSession();
+      if (sessionResult.error) {
+        console.error('Supabase session lookup failed before opening Owner Mode.', sessionResult.error);
+        setOwnerError(
+          `Supabase session check failed: ${getNetworkErrorMessage(sessionResult.error, 'Could not verify session.')}`
+        );
+        return;
+      }
+      sessionData = sessionResult.data;
+    } catch (error) {
+      console.error('Supabase session lookup threw before opening Owner Mode.', error);
+      setOwnerError(getNetworkErrorMessage(error, 'Could not verify session. Please check your connection.'));
+      return;
     }
     const authUser = sessionData.session?.user ?? null;
     if (!authUser) {
@@ -620,58 +986,71 @@ export function App() {
     };
     setUser(signedInUser);
 
-    const { data: sessionData, error: sessionError } =
-      await supabase.auth.getSession();
-    if (sessionError) {
-      console.error('Supabase session lookup failed after owner sign-in.', sessionError);
-      setOwnerError(`Supabase session check failed: ${sessionError.message}`);
-      return;
-    }
-    const authUser = sessionData.session?.user;
-    if (!authUser) {
-      setOwnerError('Supabase sign-in did not create a valid session.');
-      return;
-    }
+    try {
+      const { data: sessionData, error: sessionError } =
+        await supabase.auth.getSession();
+      if (sessionError) {
+        console.error('Supabase session lookup failed after owner sign-in.', sessionError);
+        setOwnerError(
+          `Supabase session check failed: ${getNetworkErrorMessage(sessionError, 'Could not verify session.')}`
+        );
+        return;
+      }
+      const authUser = sessionData.session?.user;
+      if (!authUser) {
+        setOwnerError('Supabase sign-in did not create a valid session.');
+        return;
+      }
 
-    const { data: signedInProfile, error: profileError } = await supabase
-      .from('profiles')
-      .select('id,email,role,created_at')
-      .eq('id', authUser.id)
-      .maybeSingle();
+      const { data: signedInProfile, error: profileError } = await supabase
+        .from('profiles')
+        .select('id,email,role,created_at')
+        .eq('id', authUser.id)
+        .maybeSingle();
 
-    if (profileError) {
-      console.error('Supabase profile lookup failed after owner sign-in.', profileError);
-      setOwnerMode(false);
-      setOwnerError(`Owner profile could not be loaded: ${profileError.message}`);
-      return;
-    }
+      if (profileError) {
+        console.error('Supabase profile lookup failed after owner sign-in.', profileError);
+        setOwnerMode(false);
+        setOwnerError(
+          `Owner profile could not be loaded: ${getNetworkErrorMessage(profileError, 'Profile lookup failed.')}`
+        );
+        return;
+      }
 
-    const verifiedProfile = signedInProfile as ProfileRow | null;
-    const { data: ownerRpc, error: ownerRpcError } =
-      await supabase.rpc('is_owner_user');
-    if (ownerRpcError) {
-      console.error('Supabase is_owner_user check failed after sign-in.', ownerRpcError);
+      const verifiedProfile = signedInProfile as ProfileRow | null;
+      const { data: ownerRpc, error: ownerRpcError } =
+        await supabase.rpc('is_owner_user');
+      if (ownerRpcError) {
+        console.error('Supabase is_owner_user check failed after sign-in.', ownerRpcError);
+        setOwnerMode(false);
+        setIsOwnerSignInOpen(false);
+        setOwnerError(
+          `Owner check failed: ${getNetworkErrorMessage(ownerRpcError, 'Owner check failed.')}`
+        );
+        return;
+      }
+      const sessionEmail = authUser.email?.toLowerCase().trim();
+      if (
+        sessionEmail === OWNER_EMAIL &&
+        verifiedProfile?.role === 'owner' &&
+        ownerRpc === true
+      ) {
+        setOwnerError('');
+        setOwnerMode(true);
+        setIsOwnerSignInOpen(false);
+        setIsOwnerStudioOpen(true);
+        return;
+      }
+
       setOwnerMode(false);
       setIsOwnerSignInOpen(false);
-      setOwnerError(`Owner check failed: ${ownerRpcError.message}`);
-      return;
-    }
-    const sessionEmail = authUser.email?.toLowerCase().trim();
-    if (
-      sessionEmail === OWNER_EMAIL &&
-      verifiedProfile?.role === 'owner' &&
-      ownerRpc === true
-    ) {
-      setOwnerError('');
-      setOwnerMode(true);
+      setOwnerError('This account is not assigned the owner role in Supabase profiles.');
+    } catch (error) {
+      console.error('Owner verification failed after sign-in.', error);
+      setOwnerMode(false);
       setIsOwnerSignInOpen(false);
-      setIsOwnerStudioOpen(true);
-      return;
+      setOwnerError(getNetworkErrorMessage(error, 'Could not verify owner account.'));
     }
-
-    setOwnerMode(false);
-    setIsOwnerSignInOpen(false);
-    setOwnerError('This account is not assigned the owner role in Supabase profiles.');
   }, [user]);
 
   const handleRequestAddVideo = useCallback(() => {
@@ -690,34 +1069,87 @@ export function App() {
     );
   }, []);
 
-  const syncAppContent = useCallback(async (
-    nextCourses: CourseInfo[],
-    nextAds: OwnerAd[],
-    nextDeletedCourseIds: CourseKey[]
-  ): Promise<boolean> => {
-    if (!supabase) {
-      setOwnerError('Supabase is unavailable. Changes remain in local browser storage.');
-      return false;
-    }
-    const { error } = await supabase.from('app_content').upsert({
-      id: 'main',
-      courses: nextCourses,
-      ads: nextAds,
-      deleted_course_ids: nextDeletedCourseIds,
-      updated_at: new Date().toISOString(),
-    }, { onConflict: 'id' });
-    if (error) {
-      console.error('Supabase app_content sync failed; local fallback remains active.', error);
-      setOwnerError(`Supabase sync failed: ${error.message || 'Could not save app content.'}`);
-      return false;
-    }
-    setOwnerError('');
-    return true;
-  }, []);
+  // Partial column updates avoid re-uploading the ~608 KB ads blob when only courses
+  // change (and vice versa), eliminating save lag and accidental cross-field overwrites.
+  const syncAppContentPatch = useCallback(
+    async (
+      patch: {
+        courses?: CourseInfo[];
+        ads?: OwnerAd[];
+        deleted_course_ids?: CourseKey[];
+      },
+      fallbackFull: {
+        courses: CourseInfo[];
+        ads: OwnerAd[];
+        deleted_course_ids: CourseKey[];
+      }
+    ): Promise<boolean> => {
+      if (!supabase) {
+        setOwnerError('Supabase is unavailable. Changes remain in local cache.');
+        return false;
+      }
+      const nextUpdatedAt = new Date().toISOString();
+      try {
+        const { data, error } = await supabase
+          .from('app_content')
+          .update({
+            ...patch,
+            updated_at: nextUpdatedAt,
+          })
+          .eq('id', 'main')
+          .select('updated_at')
+          .maybeSingle();
+
+        if (error) {
+          console.error('Supabase app_content update failed.', error);
+          setOwnerError(
+            `Sync failed: ${getNetworkErrorMessage(error, 'Could not save app content.')}`
+          );
+          return false;
+        }
+
+        // If row 'main' does not exist yet, initialize it with a full upsert.
+        if (!data) {
+          const { data: upserted, error: upsertError } = await supabase
+            .from('app_content')
+            .upsert(
+              {
+                id: 'main',
+                ...fallbackFull,
+                updated_at: nextUpdatedAt,
+              },
+              { onConflict: 'id' }
+            )
+            .select('updated_at')
+            .maybeSingle();
+          if (upsertError) {
+            console.error('Supabase app_content upsert failed.', upsertError);
+            setOwnerError(
+              `Sync failed: ${getNetworkErrorMessage(upsertError, 'Could not save app content.')}`
+            );
+            return false;
+          }
+          cachedContentUpdatedAtRef.current = upserted?.updated_at ?? nextUpdatedAt;
+        } else {
+          cachedContentUpdatedAtRef.current = data.updated_at ?? nextUpdatedAt;
+        }
+
+        setOwnerError('');
+        return true;
+      } catch (error) {
+        console.error('Supabase app_content sync threw.', error);
+        setOwnerError(
+          `Sync failed: ${getNetworkErrorMessage(error, 'Could not save app content.')}`
+        );
+        return false;
+      }
+    },
+    []
+  );
 
   const handleAddOwnerVideo = useCallback(
-    (courseId: CourseKey, video: CourseVideo) => {
-      if (!ownerMode) return;
+    async (courseId: CourseKey, video: CourseVideo): Promise<boolean> => {
+      if (!ownerMode) return false;
       if (savedCourses.some((course) => course.id === courseId)) {
         const nextCourses = savedCourses.map((course) =>
           course.id === courseId
@@ -725,25 +1157,43 @@ export function App() {
             : course
         );
         setSavedCourses(nextCourses);
-        void syncAppContent(
-          buildCourses(nextCourses, ownerVideos, deletedVideoKeys, deletedCourseIds),
-          ownerAds,
+        const fullCourses = buildCourses(
+          nextCourses,
+          ownerVideos,
+          deletedVideoKeys,
           deletedCourseIds
         );
-      } else {
-        const nextOwnerVideos = {
-          ...ownerVideos,
-          [courseId]: [...(ownerVideos[courseId] ?? []), video],
-        };
-        setOwnerVideos(nextOwnerVideos);
-        void syncAppContent(
-          buildCourses(savedCourses, nextOwnerVideos, deletedVideoKeys, deletedCourseIds),
-          ownerAds,
-          deletedCourseIds
+        return syncAppContentPatch(
+          { courses: fullCourses, deleted_course_ids: deletedCourseIds },
+          { courses: fullCourses, ads: ownerAds, deleted_course_ids: deletedCourseIds }
         );
       }
+
+      const nextOwnerVideos = {
+        ...ownerVideos,
+        [courseId]: [...(ownerVideos[courseId] ?? []), video],
+      };
+      setOwnerVideos(nextOwnerVideos);
+      const fullCourses = buildCourses(
+        savedCourses,
+        nextOwnerVideos,
+        deletedVideoKeys,
+        deletedCourseIds
+      );
+      return syncAppContentPatch(
+        { courses: fullCourses, deleted_course_ids: deletedCourseIds },
+        { courses: fullCourses, ads: ownerAds, deleted_course_ids: deletedCourseIds }
+      );
     },
-    [deletedCourseIds, deletedVideoKeys, ownerAds, ownerMode, ownerVideos, savedCourses, syncAppContent]
+    [
+      deletedCourseIds,
+      deletedVideoKeys,
+      ownerAds,
+      ownerMode,
+      ownerVideos,
+      savedCourses,
+      syncAppContentPatch,
+    ]
   );
 
   const handleDeleteOwnerVideo = useCallback(
@@ -751,18 +1201,23 @@ export function App() {
       if (!ownerMode) return;
       if (savedCourses.some((course) => course.id === courseId)) {
         const nextCourses = savedCourses.map((course) =>
-            course.id === courseId
-              ? {
-                  ...course,
-                  videos: course.videos.filter((video) => video.id !== videoRecordId),
-                }
-              : course
+          course.id === courseId
+            ? {
+                ...course,
+                videos: course.videos.filter((video) => video.id !== videoRecordId),
+              }
+            : course
         );
         setSavedCourses(nextCourses);
-        void syncAppContent(
-          buildCourses(nextCourses, ownerVideos, deletedVideoKeys, deletedCourseIds),
-          ownerAds,
+        const fullCourses = buildCourses(
+          nextCourses,
+          ownerVideos,
+          deletedVideoKeys,
           deletedCourseIds
+        );
+        void syncAppContentPatch(
+          { courses: fullCourses, deleted_course_ids: deletedCourseIds },
+          { courses: fullCourses, ads: ownerAds, deleted_course_ids: deletedCourseIds }
         );
         return;
       }
@@ -776,65 +1231,46 @@ export function App() {
       };
       setDeletedVideoKeys(nextDeletedVideoKeys);
       setOwnerVideos(nextOwnerVideos);
-      void syncAppContent(
-        buildCourses(savedCourses, nextOwnerVideos, nextDeletedVideoKeys, deletedCourseIds),
-        ownerAds,
+      const fullCourses = buildCourses(
+        savedCourses,
+        nextOwnerVideos,
+        nextDeletedVideoKeys,
         deletedCourseIds
       );
+      void syncAppContentPatch(
+        { courses: fullCourses, deleted_course_ids: deletedCourseIds },
+        { courses: fullCourses, ads: ownerAds, deleted_course_ids: deletedCourseIds }
+      );
     },
-    [deletedCourseIds, deletedVideoKeys, ownerAds, ownerMode, ownerVideos, savedCourses, syncAppContent]
+    [
+      deletedCourseIds,
+      deletedVideoKeys,
+      ownerAds,
+      ownerMode,
+      ownerVideos,
+      savedCourses,
+      syncAppContentPatch,
+    ]
   );
 
   const handleSaveCourse = useCallback(async (course: CourseInfo) => {
     if (!ownerMode) return false;
-    const updatedCourses = savedCourses.some((saved) => saved.id === course.id)
-      ? savedCourses.map((saved) => (saved.id === course.id ? course : saved))
-      : [...savedCourses, course];
+    const sanitized = normalizeSavedCourse(course);
+    if (!sanitized) {
+      setOwnerError('Course could not be saved because required fields are invalid.');
+      return false;
+    }
+
+    const updatedCourses = savedCourses.some((saved) => saved.id === sanitized.id)
+      ? savedCourses.map((saved) => (saved.id === sanitized.id ? sanitized : saved))
+      : [...savedCourses, sanitized];
     const nextCourses = normalizeSavedCourses(updatedCourses);
-    let browserSaved = true;
+    const nextDeletedIds = deletedCourseIds.filter((id) => id !== sanitized.id);
+
     try {
       localStorage.setItem(STORAGE_KEYS.OWNER_COURSES, JSON.stringify(nextCourses));
-    } catch (error) {
-      browserSaved = false;
-      console.error('Browser storage failed while saving a course.', error);
-    }
-    setSavedCourses(nextCourses);
-    const fullCourses = buildCourses(
-      nextCourses,
-      ownerVideos,
-      deletedVideoKeys,
-      deletedCourseIds
-    );
-    const synced = await syncAppContent(fullCourses, ownerAds, deletedCourseIds);
-    if (!synced) {
-      return browserSaved;
-    }
-    return true;
-  }, [
-    ownerAds,
-    deletedCourseIds,
-    deletedVideoKeys,
-    ownerMode,
-    ownerVideos,
-    savedCourses,
-    syncAppContent,
-  ]);
-
-  const handleDeleteCourse = useCallback(async (course: CourseInfo) => {
-    if (!ownerMode) return false;
-
-    const nextCourses = savedCourses.filter((saved) => saved.id !== course.id);
-    const nextDeletedIds = course.isOwnerCreated
-      ? deletedCourseIds
-      : [...deletedCourseIds.filter((id) => id !== course.id), course.id];
-
-    let browserSaved = true;
-    try {
-      localStorage.setItem(STORAGE_KEYS.OWNER_COURSES, JSON.stringify(nextCourses));
-      localStorage.setItem(STORAGE_KEYS.DELETED_COURSES, JSON.stringify(nextDeletedIds));
-    } catch (error) {
-      browserSaved = false;
-      console.error('Browser storage failed while deleting a course.', error);
+    } catch {
+      // IndexedDB handles large base64 cover images cleanly.
     }
     setSavedCourses(nextCourses);
     setDeletedCourseIds(nextDeletedIds);
@@ -845,12 +1281,62 @@ export function App() {
       deletedVideoKeys,
       nextDeletedIds
     );
-    const synced = await syncAppContent(fullCourses, ownerAds, nextDeletedIds);
-    if (!synced) {
-      return browserSaved;
+    await writeCachedAppContent({
+      courses: nextCourses,
+      ads: ownerAds,
+      deletedCourseIds: nextDeletedIds,
+      updatedAt: cachedContentUpdatedAtRef.current,
+    });
+    const synced = await syncAppContentPatch(
+      { courses: fullCourses, deleted_course_ids: nextDeletedIds },
+      { courses: fullCourses, ads: ownerAds, deleted_course_ids: nextDeletedIds }
+    );
+    return synced || !supabase;
+  }, [
+    ownerAds,
+    deletedCourseIds,
+    deletedVideoKeys,
+    ownerMode,
+    ownerVideos,
+    savedCourses,
+    syncAppContentPatch,
+  ]);
+
+  const handleDeleteCourse = useCallback(async (course: CourseInfo) => {
+    if (!ownerMode) return false;
+
+    const nextCourses = savedCourses.filter((saved) => saved.id !== course.id);
+    const nextDeletedIds = course.isOwnerCreated
+      ? deletedCourseIds
+      : [...deletedCourseIds.filter((id) => id !== course.id), course.id];
+
+    try {
+      localStorage.setItem(STORAGE_KEYS.OWNER_COURSES, JSON.stringify(nextCourses));
+      localStorage.setItem(STORAGE_KEYS.DELETED_COURSES, JSON.stringify(nextDeletedIds));
+    } catch {
+      // IndexedDB handles persistence fallback cleanly.
     }
-    return true;
-  }, [deletedCourseIds, deletedVideoKeys, ownerAds, ownerMode, ownerVideos, savedCourses, syncAppContent]);
+    setSavedCourses(nextCourses);
+    setDeletedCourseIds(nextDeletedIds);
+
+    const fullCourses = buildCourses(
+      nextCourses,
+      ownerVideos,
+      deletedVideoKeys,
+      nextDeletedIds
+    );
+    await writeCachedAppContent({
+      courses: nextCourses,
+      ads: ownerAds,
+      deletedCourseIds: nextDeletedIds,
+      updatedAt: cachedContentUpdatedAtRef.current,
+    });
+    const synced = await syncAppContentPatch(
+      { courses: fullCourses, deleted_course_ids: nextDeletedIds },
+      { courses: fullCourses, ads: ownerAds, deleted_course_ids: nextDeletedIds }
+    );
+    return synced || !supabase;
+  }, [deletedCourseIds, deletedVideoKeys, ownerAds, ownerMode, ownerVideos, savedCourses, syncAppContentPatch]);
 
   const handleOpenCourseBuilder = useCallback((course: CourseInfo | null = null) => {
     if (!ownerMode) return;
@@ -861,17 +1347,26 @@ export function App() {
   const persistOwnerAds = useCallback((nextAds: OwnerAd[]) => {
     try {
       localStorage.setItem(STORAGE_KEYS.OWNER_ADS, JSON.stringify(nextAds));
-      setOwnerAds(nextAds);
-      void syncAppContent(
-        buildCourses(savedCourses, ownerVideos, deletedVideoKeys, deletedCourseIds),
-        nextAds,
-        deletedCourseIds
-      );
-      return true;
     } catch {
-      return false;
+      // IndexedDB handles large ad image payloads without throwing quota errors.
     }
-  }, [deletedCourseIds, deletedVideoKeys, ownerVideos, savedCourses, syncAppContent]);
+    setOwnerAds(nextAds);
+    void writeCachedAppContent({
+      courses: savedCourses,
+      ads: nextAds,
+      deletedCourseIds,
+      updatedAt: cachedContentUpdatedAtRef.current,
+    });
+    void syncAppContentPatch(
+      { ads: nextAds },
+      {
+        courses: buildCourses(savedCourses, ownerVideos, deletedVideoKeys, deletedCourseIds),
+        ads: nextAds,
+        deleted_course_ids: deletedCourseIds,
+      }
+    );
+    return true;
+  }, [deletedCourseIds, deletedVideoKeys, ownerVideos, savedCourses, syncAppContentPatch]);
 
   const handleAddOwnerAd = useCallback((ad: OwnerAd) => {
     if (!ownerMode) return false;
@@ -894,17 +1389,26 @@ export function App() {
   const defaultModalCourseId: CourseKey = activeCourse ? activeCourse.id : 'html';
   const pageNumber = getPageNumber(currentPage, courses);
   const totalPageCount = getTotalPageCount(courses);
-  const freeCourseIds = new Set<CourseId>(['html', 'css', 'javascript']);
+  const freeCourseIds = useMemo(() => new Set<CourseId>(['html', 'css', 'javascript']), []);
   const hasActiveSubscription =
     subscription?.status === 'active' &&
     Boolean(subscription.expires_at) &&
     new Date(subscription.expires_at as string).getTime() > accessNow;
+
+  useEffect(() => {
+    if (!activeCourse || !user) return;
+    const isFreeCourse = freeCourseIds.has(activeCourse.id as CourseId);
+    if (!isFreeCourse && !hasActiveSubscription && !ownerMode) {
+      setCurrentPage('selection');
+    }
+  }, [activeCourse, freeCourseIds, hasActiveSubscription, ownerMode, user]);
 
   const renderPage = () => {
     if (currentPage === 'loading') {
       return (
         <LoadingPage
           totalPageCount={totalPageCount}
+          isReady={isAuthHydrated}
           onComplete={handleLoadingComplete}
         />
       );
@@ -932,7 +1436,11 @@ export function App() {
           accessNow={accessNow}
           onSelectCourse={(courseId) => {
             const isFree = courseId === 'html' || courseId === 'css' || courseId === 'javascript';
-            if (isFree || hasActiveSubscription || ownerMode) setCurrentPage(courseId);
+            if (isFree || hasActiveSubscription || ownerMode) {
+              setCurrentPage(courseId);
+            } else {
+              setIsPremiumModalOpen(true);
+            }
           }}
           onNavigate={(p) => setCurrentPage(p)}
           onOpenAddVideo={handleRequestAddVideo}
@@ -957,7 +1465,6 @@ export function App() {
     if (activeCourse) {
       const isFreeCourse = freeCourseIds.has(activeCourse.id as CourseId);
       if (!isFreeCourse && !hasActiveSubscription && !ownerMode) {
-        setCurrentPage('selection');
         return null;
       }
       const idx = COURSE_ORDER.indexOf(activeCourse.id as CourseId);
@@ -999,6 +1506,13 @@ export function App() {
       <div className="aurora-backdrop" aria-hidden="true" />
       <div className="orb orb-1" aria-hidden="true" />
       <div className="orb orb-2" aria-hidden="true" />
+
+      {!isOnline && (
+        <div className="offline-banner" role="status" aria-live="polite">
+          <WifiOff size={15} />
+          <span>You are offline — showing saved content</span>
+        </div>
+      )}
 
       <AdBanner ads={ownerAds} />
       {currentPage !== 'loading' && (
@@ -1051,14 +1565,22 @@ export function App() {
         onSignedIn={handleOwnerSignedIn}
       />
 
+      <PremiumModal
+        isOpen={isPremiumModalOpen}
+        onClose={() => setIsPremiumModalOpen(false)}
+      />
+
       <OwnerStudioModal
         isOpen={isOwnerStudioOpen}
         ownerMode={ownerMode}
+        ownerEmail={user?.gmail ?? null}
+        serverClockOffsetMs={serverClockOffsetMs}
         courses={courses}
         onClose={() => {
           setIsOwnerStudioOpen(false);
           setOwnerMode(false);
         }}
+        onSyncServerTime={syncServerTime}
         onOpenCourseBuilder={(course) => handleOpenCourseBuilder(course ?? null)}
         onDeleteCourse={handleDeleteCourse}
       />

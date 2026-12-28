@@ -1,20 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, Sparkles } from 'lucide-react';
+import { ArrowRight } from 'lucide-react';
 
 interface LoadingPageProps {
   totalPageCount: number;
+  isReady?: boolean;
   onComplete: () => void;
 }
 
 export const LoadingPage: React.FC<LoadingPageProps> = ({
   totalPageCount,
+  isReady = true,
   onComplete,
 }) => {
   const [progress, setProgress] = useState(0);
 
   useEffect(() => {
     const start = performance.now();
-    const duration = 2300;
+    // Brief polished splash (~650ms) instead of blocking returning users for 2.55s.
+    const duration = 650;
     let rafId = 0;
 
     const tick = (now: number) => {
@@ -29,7 +32,7 @@ export const LoadingPage: React.FC<LoadingPageProps> = ({
     rafId = requestAnimationFrame(tick);
     const timer = window.setTimeout(() => {
       onComplete();
-    }, 2550);
+    }, 700);
 
     return () => {
       cancelAnimationFrame(rafId);
@@ -60,7 +63,7 @@ export const LoadingPage: React.FC<LoadingPageProps> = ({
           <div className="logo-ring" />
           <div className="logo-ring-inner" />
           <div className="logo-core">
-            <Sparkles size={34} />
+            <img src="/app-logo.png" alt="App Logo" className="app-logo-img" />
           </div>
         </div>
 
@@ -68,7 +71,9 @@ export const LoadingPage: React.FC<LoadingPageProps> = ({
           Aetheris Academy
         </h1>
         <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.96rem' }}>
-          Crafting your rare {totalPageCount}-page glassmorphic learning experience...
+          {isReady
+            ? 'Opening your studio...'
+            : 'Restoring your session & saved courses...'}
         </p>
 
         <div className="loading-bar-track" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
@@ -85,7 +90,7 @@ export const LoadingPage: React.FC<LoadingPageProps> = ({
             marginBottom: '22px',
           }}
         >
-          <span>Loading Light &amp; Night Studios</span>
+          <span>Eye-care Studio Ready</span>
           <span className="font-mono" style={{ fontWeight: 700 }}>
             {progress}%
           </span>

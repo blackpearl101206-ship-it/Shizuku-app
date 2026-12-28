@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, Film, PlusCircle, X } from 'lucide-react';
 import { CourseInfo, CourseKey, CourseVideo } from '../types/app';
-import { extractYouTubeVideoId, getYouTubeEmbedUrl } from '../utils/youtube';
+import { parseCourseVideoLink } from '../utils/courseVideo';
+import { getYouTubeEmbedUrl } from '../utils/youtube';
 
 interface OwnerVideoModalProps {
   isOpen: boolean;
@@ -9,7 +10,7 @@ interface OwnerVideoModalProps {
   courses: CourseInfo[];
   defaultCourseId: CourseKey;
   onClose: () => void;
-  onAddVideo: (courseId: CourseKey, video: CourseVideo) => void;
+  onAddVideo: (courseId: CourseKey, video: CourseVideo) => Promise<boolean>;
 }
 
 export const OwnerVideoModal: React.FC<OwnerVideoModalProps> = ({
@@ -33,24 +34,28 @@ export const OwnerVideoModal: React.FC<OwnerVideoModalProps> = ({
   const [refAppDesc, setRefAppDesc] = useState('');
   const [refAppCode, setRefAppCode] = useState('');
   const [error, setError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   React.useEffect(() => {
     setTargetCourseId(defaultCourseId);
+    if (isOpen) {
+      setError('');
+    }
   }, [defaultCourseId, isOpen]);
 
-  const extractedId = useMemo(
-    () => extractYouTubeVideoId(rawVideoInput),
+  const parsedSource = useMemo(
+    () => parseCourseVideoLink(rawVideoInput),
     [rawVideoInput]
   );
 
   if (!isOpen || !ownerMode) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!ownerMode) return;
-    if (!extractedId) {
+    if (!ownerMode || isSubmitting) return;
+    if (!parsedSource) {
       setError(
-        'Please enter a valid YouTube watch URL, short youtu.be URL, or 11-character videoId.'
+        'Please enter a valid YouTube URL / 11-char videoId, or a direct http(s) MP4/WebM/OGG URL.'
       );
       return;
     }
@@ -69,11 +74,11 @@ export const OwnerVideoModal: React.FC<OwnerVideoModalProps> = ({
     }
 
     const newVideo: CourseVideo = {
-      id: `owner-${Date.now()}`,
-      videoId: extractedId,
+      id: `owner-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ...parsedSource,
       title: title.trim(),
       instructor: instructor.trim() || 'Course Owner',
-      duration: duration.trim() || '15:00',
+      duration: duration.trim() || 'Not specified',
       level,
       summaryLetters: letters,
       keyTakeaways: [
@@ -100,22 +105,31 @@ export const OwnerVideoModal: React.FC<OwnerVideoModalProps> = ({
         codeLanguage: targetCourseId === 'cpp' ? 'cpp' : targetCourseId === 'database' ? 'sql' : 'txt',
         codeSnippet:
           refAppCode.trim() ||
-          `// Starter blueprint for ${title.trim()}\n// Video ID: ${extractedId}\nconsole.log("Ready to build!");`,
+          `// Starter blueprint for ${title.trim()}\n// Source: ${parsedSource.videoId || parsedSource.videoUrl}\nconsole.log("Ready to build!");`,
       },
       isOwnerAdded: true,
       addedAt: new Date().toISOString(),
     };
 
-    onAddVideo(targetCourseId, newVideo);
-    setRawVideoInput('');
-    setTitle('');
-    setSummaryText('');
-    setRefAppName('');
-    setRefAppTagline('');
-    setRefAppDesc('');
-    setRefAppCode('');
-    setError('');
-    onClose();
+    setIsSubmitting(true);
+    try {
+      const ok = await onAddVideo(targetCourseId, newVideo);
+      if (!ok) {
+        setError('Could not save this video to Supabase. Please check your connection and try again.');
+        return;
+      }
+      setRawVideoInput('');
+      setTitle('');
+      setSummaryText('');
+      setRefAppName('');
+      setRefAppTagline('');
+      setRefAppDesc('');
+      setRefAppCode('');
+      setError('');
+      onClose();
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -188,26 +202,32 @@ export const OwnerVideoModal: React.FC<OwnerVideoModalProps> = ({
                 setError('');
               }}
             />
-            {extractedId ? (
+            {parsedSource ? (
               <div
                 style={{
                   display: 'flex',
                   alignItems: 'center',
                   gap: '8px',
                   fontSize: '0.82rem',
-                  color: '#10b981',
+                  color: 'var(--status-success)',
                   fontWeight: 600,
                 }}
               >
                 <CheckCircle2 size={15} />
                 <span>
-                  Extracted 11-char videoId: <code>{extractedId}</code> →{' '}
-                  <code>{getYouTubeEmbedUrl(extractedId)}</code>
+                  {parsedSource.videoType === 'youtube' ? (
+                    <>
+                      Valid YouTube videoId: <code>{parsedSource.videoId}</code> →{' '}
+                      <code>{getYouTubeEmbedUrl(parsedSource.videoId)}</code>
+                    </>
+                  ) : (
+                    <>Valid direct video URL: <code>{parsedSource.videoUrl}</code></>
+                  )}
                 </span>
               </div>
             ) : rawVideoInput.trim() ? (
-              <div style={{ fontSize: '0.82rem', color: '#f43f5e' }}>
-                Could not extract an 11-character YouTube videoId yet.
+              <div style={{ fontSize: '0.82rem', color: 'var(--status-danger)' }}>
+                Enter a valid YouTube URL/ID or direct http(s) MP4/WebM/OGG link.
               </div>
             ) : null}
           </div>
@@ -365,8 +385,8 @@ export const OwnerVideoModal: React.FC<OwnerVideoModalProps> = ({
               style={{
                 padding: '10px 14px',
                 borderRadius: '12px',
-                background: 'rgba(244, 63, 94, 0.14)',
-                color: '#f43f5e',
+                background: 'rgba(214, 122, 135, 0.14)',
+                color: 'var(--status-danger)',
                 fontSize: '0.86rem',
                 fontWeight: 600,
                 marginBottom: '14px',
@@ -380,9 +400,9 @@ export const OwnerVideoModal: React.FC<OwnerVideoModalProps> = ({
             <button type="button" className="btn-glass" onClick={onClose}>
               Cancel
             </button>
-            <button type="submit" className="btn-primary">
+            <button type="submit" className="btn-primary" disabled={isSubmitting}>
               <PlusCircle size={18} />
-              <span>Publish Video to Course</span>
+              <span>{isSubmitting ? 'Publishing...' : 'Publish Video to Course'}</span>
             </button>
           </div>
         </form>

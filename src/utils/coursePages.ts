@@ -8,7 +8,14 @@ export function normalizeSavedCourses(courses: CourseInfo[]): CourseInfo[] {
   let nextPageNumber =
     Math.max(3, ...DEFAULT_COURSES.map((course) => course.pageNumber)) + 1;
 
-  return courses.map((course) => {
+  // Deduplicate by course id (last write wins) to avoid duplicate keys or page collisions.
+  const dedupedMap = new Map<string, CourseInfo>();
+  for (const course of courses) {
+    if (!course?.id) continue;
+    dedupedMap.set(course.id, course);
+  }
+
+  return [...dedupedMap.values()].map((course) => {
     const defaultPageNumber = defaultPageNumbers.get(course.id as CourseId);
     if (defaultPageNumber !== undefined) {
       return { ...course, pageNumber: defaultPageNumber };
@@ -19,5 +26,6 @@ export function normalizeSavedCourses(courses: CourseInfo[]): CourseInfo[] {
 }
 
 export function getTotalPageCount(courses: CourseInfo[]): number {
+  if (courses.length === 0) return 4;
   return Math.max(3, ...courses.map((course) => course.pageNumber)) + 1;
 }

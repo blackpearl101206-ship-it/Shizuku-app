@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -8,6 +8,7 @@ import {
   Clock,
   Copy,
   Layers,
+  Play,
   Plus,
   Sparkles,
   Trash2,
@@ -36,35 +37,70 @@ interface CourseLessonCardProps {
   course: CourseInfo;
   video: CourseInfo['videos'][number];
   lessonNumber: number;
+  isActivePlayer: boolean;
   ownerMode: boolean;
+  onActivatePlayer: (lessonId: string) => void;
   onDeleteOwnerVideo: (courseId: CourseKey, videoRecordId: string) => void;
 }
 
-const CourseLessonCard: React.FC<CourseLessonCardProps> = ({
+function getYouTubeThumbnailUrl(videoId: string): string {
+  return `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+}
+
+const CourseLessonCard: React.FC<CourseLessonCardProps> = React.memo(({
   course,
   video,
   lessonNumber,
+  isActivePlayer,
   ownerMode,
+  onActivatePlayer,
   onDeleteOwnerVideo,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [isFrameReady, setIsFrameReady] = useState(false);
+  const [thumbFailed, setThumbFailed] = useState(false);
   const summaryRef = useRef<HTMLElement>(null);
   const youtubeFrameRef = useRef<HTMLIFrameElement>(null);
-  const embedUrl = video.videoUrl
-    ? ''
-    : `${getYouTubeEmbedUrl(video.videoId)}&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`;
 
-  const scrollToSummary = () => {
-    summaryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
+  const safeOrigin =
+    typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)
+      ? `&origin=${encodeURIComponent(window.location.origin)}`
+      : '';
+  const embedUrl = useMemo(() => {
+    if (video.videoUrl || !video.videoId) return '';
+    try {
+      return `${getYouTubeEmbedUrl(video.videoId)}&enablejsapi=1${safeOrigin}`;
+    } catch {
+      return '';
+    }
+  }, [safeOrigin, video.videoId, video.videoUrl]);
 
   useEffect(() => {
-    if (video.videoUrl) return;
-    const frameWindow = youtubeFrameRef.current?.contentWindow;
-    if (!frameWindow) return;
+    setIsFrameReady(false);
+  }, [isActivePlayer, video.id]);
+
+  useEffect(() => {
+    setThumbFailed(false);
+  }, [video.videoId]);
+
+  const scrollToSummary = useCallback(() => {
+    summaryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
+
+  // Attach postMessage listener only for the single active YouTube iframe.
+  useEffect(() => {
+    if (!isActivePlayer || video.videoUrl || !embedUrl) return;
 
     const handlePlayerMessage = (event: MessageEvent) => {
-      if (event.source !== frameWindow || event.origin !== 'https://www.youtube.com') return;
+      const frameWindow = youtubeFrameRef.current?.contentWindow;
+      if (
+        !frameWindow ||
+        event.source !== frameWindow ||
+        (event.origin !== 'https://www.youtube.com' &&
+          event.origin !== 'https://www.youtube-nocookie.com')
+      ) {
+        return;
+      }
       if (typeof event.data !== 'string') return;
       try {
         const message: { event?: string; info?: number } = JSON.parse(event.data);
@@ -78,9 +114,10 @@ const CourseLessonCard: React.FC<CourseLessonCardProps> = ({
 
     window.addEventListener('message', handlePlayerMessage);
     return () => window.removeEventListener('message', handlePlayerMessage);
-  }, [video.id, video.videoUrl]);
+  }, [embedUrl, isActivePlayer, scrollToSummary, video.id, video.videoUrl]);
 
   const handleYouTubeFrameLoad = (event: React.SyntheticEvent<HTMLIFrameElement>) => {
+    setIsFrameReady(true);
     const player = event.currentTarget.contentWindow;
     const playerId = `course-video-player-${video.id}`;
     player?.postMessage(
@@ -116,7 +153,8 @@ const CourseLessonCard: React.FC<CourseLessonCardProps> = ({
 
   return (
     <article
-      className="glass-card lesson-card"
+      id={`lesson-card-${video.id}`}
+      className={`glass-card lesson-card${isActivePlayer ? ' is-active-lesson' : ''}`}
       aria-label={`Lesson ${lessonNumber}: ${video.title}`}
     >
       <header className="lesson-card-heading">
@@ -146,26 +184,69 @@ const CourseLessonCard: React.FC<CourseLessonCardProps> = ({
       </div>
 
       <div className="video-aspect-16-9 lesson-video">
-        {video.videoUrl ? (
-          <video
-            key={video.id}
-            src={video.videoUrl}
-            controls
-            playsInline
-            onEnded={scrollToSummary}
-            aria-label={`Lesson ${lessonNumber}: ${video.title}`}
-          />
+        {isActivePlayer ? (
+          video.videoUrl ? (
+            <video
+              key={video.id}
+              src={video.videoUrl}
+              controls
+              playsInline
+              preload="metadata"
+              onLoadedData={() => setIsFrameReady(true)}
+              onEnded={scrollToSummary}
+              aria-label={`Lesson ${lessonNumber}: ${video.title}`}
+            />
+          ) : embedUrl ? (
+            <>
+              {!isFrameReady && (
+                <div className="video-skeleton" aria-hidden="true">
+                  <div className="video-skeleton-shimmer" />
+                  <span>Loading video player…</span>
+                </div>
+              )}
+              <iframe
+                key={video.id}
+                ref={youtubeFrameRef}
+                src={embedUrl}
+                title={`Lesson ${lessonNumber}: ${video.title}`}
+                loading="eager"
+                onLoad={handleYouTubeFrameLoad}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                allowFullScreen
+                referrerPolicy="strict-origin-when-cross-origin"
+              />
+            </>
+          ) : (
+            <div className="video-skeleton">
+              <span>Invalid video link for this lesson.</span>
+            </div>
+          )
         ) : (
-          <iframe
-            key={video.id}
-            ref={youtubeFrameRef}
-            src={embedUrl}
-            title={`Lesson ${lessonNumber}: ${video.title}`}
-            onLoad={handleYouTubeFrameLoad}
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-            allowFullScreen
-            referrerPolicy="strict-origin-when-cross-origin"
-          />
+          <button
+            type="button"
+            className="video-facade-button"
+            onClick={() => onActivatePlayer(video.id)}
+            aria-label={`Play Lesson ${lessonNumber}: ${video.title}`}
+          >
+            {!video.videoUrl && video.videoId && !thumbFailed ? (
+              <img
+                src={getYouTubeThumbnailUrl(video.videoId)}
+                alt=""
+                loading="lazy"
+                decoding="async"
+                className="video-facade-thumb"
+                onError={() => setThumbFailed(true)}
+              />
+            ) : (
+              <div className="video-facade-fallback" aria-hidden="true" />
+            )}
+            <span className="video-facade-overlay">
+              <span className="video-facade-play">
+                <Play size={22} fill="currentColor" />
+              </span>
+              <span className="video-facade-label">Tap to load Lesson {lessonNumber}</span>
+            </span>
+          </button>
         )}
       </div>
 
@@ -260,7 +341,9 @@ const CourseLessonCard: React.FC<CourseLessonCardProps> = ({
       )}
     </article>
   );
-};
+});
+
+CourseLessonCard.displayName = 'CourseLessonCard';
 
 export const CoursePage: React.FC<CoursePageProps> = ({
   course,
@@ -276,21 +359,68 @@ export const CoursePage: React.FC<CoursePageProps> = ({
   onEditCourse,
   onDeleteOwnerVideo,
 }) => {
+  // Only ONE heavy video/iframe player is mounted at a time so courses with
+  // 15–50 lessons open instantaneously without freezing Android WebView.
+  const [activeLessonId, setActiveLessonId] = useState<string>(
+    () => course.videos[0]?.id ?? ''
+  );
+
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    setActiveLessonId(course.videos[0]?.id ?? '');
   }, [course.id]);
 
+  // If the currently active lesson is deleted, fall back to the first remaining lesson.
+  useEffect(() => {
+    if (course.videos.length === 0) {
+      setActiveLessonId('');
+      return;
+    }
+    if (!course.videos.some((video) => video.id === activeLessonId)) {
+      setActiveLessonId(course.videos[0].id);
+    }
+  }, [activeLessonId, course.videos]);
+
+  // Prefetch adjacent lesson thumbnails so switching feels instant.
+  useEffect(() => {
+    if (course.videos.length < 2) return;
+    const currentIndex = course.videos.findIndex((video) => video.id === activeLessonId);
+    const neighborIndexes = [currentIndex - 1, currentIndex + 1, currentIndex + 2];
+    for (const idx of neighborIndexes) {
+      const neighbor = course.videos[idx];
+      if (neighbor && !neighbor.videoUrl && neighbor.videoId) {
+        const img = new Image();
+        img.src = getYouTubeThumbnailUrl(neighbor.videoId);
+      }
+    }
+  }, [activeLessonId, course.videos]);
+
+  const handleActivateLesson = useCallback((lessonId: string, scrollIntoView = false) => {
+    setActiveLessonId(lessonId);
+    if (scrollIntoView) {
+      window.requestAnimationFrame(() => {
+        document
+          .getElementById(`lesson-card-${lessonId}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
+  }, []);
+
   const courseSummary = course.description?.trim() ?? '';
-  const lessonSummaries = course.videos
-    .map((video) => ({
-      id: video.id,
-      title: video.title,
-      paragraphs: [
-        ...video.summaryLetters.map((paragraph) => paragraph.trim()).filter(Boolean),
-        ...(video.lessonNotes?.trim() ? [video.lessonNotes.trim()] : []),
-      ],
-    }))
-    .filter((lesson) => lesson.paragraphs.length > 0);
+  const lessonSummaries = useMemo(
+    () =>
+      course.videos
+        .map((video) => ({
+          id: video.id,
+          title: video.title,
+          paragraphs: [
+            ...video.summaryLetters.map((paragraph) => paragraph.trim()).filter(Boolean),
+            ...(video.lessonNotes?.trim() ? [video.lessonNotes.trim()] : []),
+          ],
+        }))
+        .filter((lesson) => lesson.paragraphs.length > 0),
+    [course.videos]
+  );
 
   return (
     <article aria-label={`Page ${course.pageNumber}: ${course.title}`}>
@@ -325,7 +455,7 @@ export const CoursePage: React.FC<CoursePageProps> = ({
                 borderRadius: '999px',
                 fontSize: '0.76rem',
                 fontWeight: 700,
-                color: '#ffffff',
+                color: '#edf0f2',
                 background: `linear-gradient(135deg, ${course.accentFrom}, ${course.accentTo})`,
               }}
             >
@@ -359,8 +489,8 @@ export const CoursePage: React.FC<CoursePageProps> = ({
             style={
               isCompleted
                 ? {
-                    borderColor: 'rgba(16, 185, 129, 0.5)',
-                    color: '#10b981',
+                    borderColor: 'var(--status-success)',
+                    color: 'var(--status-success)',
                   }
                 : undefined
             }
@@ -420,6 +550,31 @@ export const CoursePage: React.FC<CoursePageProps> = ({
         </section>
       )}
 
+      {course.videos.length > 1 && (
+        <nav className="glass-card lesson-nav-strip" aria-label="Jump to lesson">
+          <span className="lesson-nav-label">
+            Lessons ({course.videos.length})
+          </span>
+          <div className="lesson-nav-pills">
+            {course.videos.map((video, index) => {
+              const isCurrent = video.id === activeLessonId;
+              return (
+                <button
+                  key={video.id}
+                  type="button"
+                  className={`lesson-nav-pill${isCurrent ? ' is-active' : ''}`}
+                  onClick={() => handleActivateLesson(video.id, true)}
+                  aria-current={isCurrent ? 'true' : undefined}
+                  title={video.title}
+                >
+                  {index + 1}
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
+
       {course.videos.length > 0 ? (
         <div className="lesson-card-list">
           {course.videos.map((video, index) => (
@@ -428,7 +583,9 @@ export const CoursePage: React.FC<CoursePageProps> = ({
               course={course}
               video={video}
               lessonNumber={index + 1}
+              isActivePlayer={video.id === activeLessonId}
               ownerMode={ownerMode}
+              onActivatePlayer={handleActivateLesson}
               onDeleteOwnerVideo={onDeleteOwnerVideo}
             />
           ))}
@@ -448,7 +605,7 @@ export const CoursePage: React.FC<CoursePageProps> = ({
           <h2 className="font-display" style={{ marginTop: 0 }}>No video lessons yet</h2>
           <p style={{ color: 'var(--text-secondary)' }}>
             {ownerMode
-              ? 'Add a YouTube lesson and its summary to this course.'
+              ? 'Add a YouTube or direct video lesson and its summary to this course.'
               : 'There are currently no video lessons in this course.'}
           </p>
           {ownerMode && (

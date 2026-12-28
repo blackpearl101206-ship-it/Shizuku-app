@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Eye, EyeOff, Lock, Mail, ShieldCheck, X } from 'lucide-react';
 import { supabase } from '../lib/supabase';
+import { getNetworkErrorMessage } from '../utils/network';
 
 interface OwnerSupabaseSignInModalProps {
   isOpen: boolean;
@@ -82,7 +83,7 @@ export const OwnerSupabaseSignInModal: React.FC<OwnerSupabaseSignInModalProps> =
                 });
               if (signInError) {
                 console.error('Supabase owner sign-in failed.', signInError);
-                setError(signInError.message || 'Could not sign in.');
+                setError(getNetworkErrorMessage(signInError, 'Could not sign in.'));
                 return;
               }
               if (!data.session) {
@@ -92,7 +93,12 @@ export const OwnerSupabaseSignInModal: React.FC<OwnerSupabaseSignInModalProps> =
               await onSignedIn(cleanEmail);
             } catch (signInException) {
               console.error('Supabase owner sign-in exception.', signInException);
-              setError('Could not sign in to Supabase. Please try again.');
+              setError(
+                getNetworkErrorMessage(
+                  signInException,
+                  'Could not sign in to Supabase. Please try again.'
+                )
+              );
             } finally {
               setIsSubmitting(false);
             }

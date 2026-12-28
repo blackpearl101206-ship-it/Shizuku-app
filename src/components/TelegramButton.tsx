@@ -1,10 +1,10 @@
-const TELEGRAM_GROUP_URL = "https://t.me/+uV8RcMhRpFFlZjI1";
+import { TELEGRAM_SUPPORT_URL } from '../utils/constants';
 
 export function TelegramButton() {
   return (
     <a
       className="telegram-fab"
-      href={TELEGRAM_GROUP_URL}
+      href={TELEGRAM_SUPPORT_URL}
       target="_blank"
       rel="noopener noreferrer"
       aria-label="Connect with us on Telegram"

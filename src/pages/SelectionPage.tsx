@@ -65,10 +65,14 @@ export const SelectionPage: React.FC<SelectionPageProps> = ({
   subscriptionExpiresAt,
   accessNow,
 }) => {
-  const completionPct = Math.round(
-    (completedCourses.length / courses.length) * 100
+  const completionPct =
+    courses.length > 0
+      ? Math.round((completedCourses.length / courses.length) * 100)
+      : 0;
+  const freeCourseIds = React.useMemo(
+    () => new Set(['html', 'css', 'javascript']),
+    []
   );
-  const freeCourseIds = new Set(['html', 'css', 'javascript']);
   const expiresAt = subscriptionExpiresAt ? new Date(subscriptionExpiresAt).getTime() : 0;
   const active = expiresAt > accessNow;
   const remaining = Math.max(0, expiresAt - accessNow);
@@ -201,7 +205,7 @@ export const SelectionPage: React.FC<SelectionPageProps> = ({
         <span style={{ color: 'var(--text-secondary)' }}>
           HTML, CSS, and JavaScript are free for every learner.
         </span>
-        <strong style={{ color: active ? '#10b981' : '#f59e0b' }}>
+        <strong style={{ color: active ? 'var(--status-success)' : 'var(--status-warning)' }}>
           {active ? `Subscription: ${countdown} remaining` : 'Premium courses locked'}
         </strong>
       </div>
@@ -219,7 +223,7 @@ export const SelectionPage: React.FC<SelectionPageProps> = ({
               className="glass-card glass-card-interactive course-box"
               onClick={() => onSelectCourse(course.id)}
               style={{
-                borderColor: isDone ? 'rgba(16, 185, 129, 0.45)' : undefined,
+                borderColor: isDone ? 'var(--status-success)' : undefined,
               }}
             >
               <div
@@ -266,7 +270,7 @@ export const SelectionPage: React.FC<SelectionPageProps> = ({
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                   {isLocked && (
-                    <span className="glass-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: '#f59e0b' }}>
+                    <span className="glass-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--status-warning)' }}>
                       <Lock size={13} /> Locked
                     </span>
                   )}
@@ -279,7 +283,7 @@ export const SelectionPage: React.FC<SelectionPageProps> = ({
                         padding: '4px 10px',
                         borderRadius: '999px',
                         background: 'rgba(16, 185, 129, 0.16)',
-                        color: '#10b981',
+                        color: 'var(--status-success)',
                         fontSize: '0.75rem',
                         fontWeight: 700,
                       }}
