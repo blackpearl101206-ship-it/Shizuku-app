@@ -513,7 +513,41 @@ export function App() {
     }
 
     let active = true;
+    let activeUserId: string | null = null;
+    let subscriptionChannel: ReturnType<typeof supabase.channel> | null = null;
     const supabaseClient = supabase;
+
+    const refreshSubscriptionOnly = async (userId: string) => {
+      try {
+        const [subscriptionResult, activeRpcResult] = await Promise.all([
+          supabaseClient
+            .from('user_subscriptions')
+            .select('id,user_id,email,status,unlocked_at,expires_at,unlocked_by,order_id,updated_at')
+            .eq('user_id', userId)
+            .maybeSingle(),
+          supabaseClient.rpc('has_active_subscription'),
+        ]);
+        if (!active) return;
+        if (subscriptionResult.error) {
+          console.error('Supabase subscription read failed.', subscriptionResult.error);
+        }
+        if (activeRpcResult.error) {
+          console.error('Supabase active subscription check failed.', activeRpcResult.error);
+          return;
+        }
+        if (activeRpcResult.data === true) {
+          const sub = (subscriptionResult.data as UserSubscription | null) ?? null;
+          setSubscription(sub);
+          void writeCachedSubscription(sub);
+        } else {
+          setSubscription(null);
+          void writeCachedSubscription(null);
+        }
+      } catch (error) {
+        console.error('Supabase subscription refresh failed.', error);
+      }
+    };
+
     const loadSupabaseAccess = async () => {
       try {
         const { data: sessionData, error: sessionError } =
@@ -535,6 +569,8 @@ export function App() {
           return;
         }
 
+        activeUserId = authUser.id;
+
         // Stale-while-revalidate: immediately paint cached subscription so paid users
         // never see a flash of "Locked" courses while network verification completes.
         void readCachedSubscription(authUser.id).then((cachedSub) => {
@@ -542,8 +578,29 @@ export function App() {
           setSubscription((prev) => prev ?? cachedSub);
         });
 
+        // Subscribe to real-time subscription changes so owner unlocks apply immediately.
+        if (!subscriptionChannel) {
+          subscriptionChannel = supabaseClient
+            .channel(`user_subscription_${authUser.id}`)
+            .on(
+              'postgres_changes',
+              {
+                event: '*',
+                schema: 'public',
+                table: 'user_subscriptions',
+                filter: `user_id=eq.${authUser.id}`,
+              },
+              () => {
+                if (!active) return;
+                void syncServerTime();
+                void refreshSubscriptionOnly(authUser.id);
+              }
+            )
+            .subscribe();
+        }
+
         // Parallelize profile, owner RPC, subscription row (needed columns only),
-        // active subscription RPC, and server time into a SINGLE round trip.
+        // and active subscription RPC into a SINGLE round trip.
         const [
           profileResult,
           ownerRpcResult,
@@ -621,16 +678,30 @@ export function App() {
       () => setAccessNow(Date.now() + serverClockOffsetRef.current),
       1_000
     );
-    const handleVisibility = () => {
+    const refreshIfVisible = () => {
       if (document.visibilityState === 'visible') {
         void syncServerTime();
+        if (activeUserId) {
+          void refreshSubscriptionOnly(activeUserId);
+        }
       }
     };
-    document.addEventListener('visibilitychange', handleVisibility);
+    const handleFocus = () => {
+      void syncServerTime();
+      if (activeUserId) {
+        void refreshSubscriptionOnly(activeUserId);
+      }
+    };
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    window.addEventListener('focus', handleFocus);
     return () => {
       active = false;
       window.clearInterval(interval);
-      document.removeEventListener('visibilitychange', handleVisibility);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+      window.removeEventListener('focus', handleFocus);
+      if (subscriptionChannel) {
+        void supabaseClient.removeChannel(subscriptionChannel);
+      }
     };
   }, [user, syncServerTime]);
 

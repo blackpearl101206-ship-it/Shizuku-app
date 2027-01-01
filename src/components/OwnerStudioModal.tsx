@@ -70,6 +70,7 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
   const [users, setUsers] = useState<OwnerUserRow[]>([]);
   const [query, setQuery] = useState('');
   const [error, setError] = useState('');
+  const [successMessage, setSuccessMessage] = useState('');
   const [unlockingEmail, setUnlockingEmail] = useState<string | null>(null);
   const [localClockTick, setLocalClockTick] = useState(() => Date.now());
   const [localOffsetMs, setLocalOffsetMs] = useState(serverClockOffsetMs);
@@ -85,6 +86,7 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setError('');
+    setSuccessMessage('');
     refreshedExpiredRef.current.clear();
   }, [isOpen]);
 
@@ -113,7 +115,20 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
           );
           return;
         }
-        setUsers((usersResult.data ?? []) as OwnerUserRow[]);
+        setUsers(
+          ((usersResult.data ?? []) as Array<Partial<OwnerUserRow> & { user_id?: string; subscription_expires_at?: string | null }>).map(
+            (row) => ({
+              id: row.id ?? row.user_id ?? row.email ?? '',
+              email: row.email ?? '',
+              role: row.role === 'owner' ? 'owner' : 'user',
+              created_at: row.created_at ?? '',
+              status: row.status ?? null,
+              unlocked_at: row.unlocked_at ?? null,
+              expires_at: row.expires_at ?? row.subscription_expires_at ?? null,
+              updated_at: row.updated_at ?? null,
+            })
+          )
+        );
       } catch (err) {
         console.error('owner_search_users request threw.', err);
         setError(getNetworkErrorMessage(err, 'Could not search users. Please try again.'));
@@ -174,6 +189,7 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
     }
 
     setError('');
+    setSuccessMessage('');
     setUnlockingEmail(profile.email);
     try {
       const { data, error: rpcError } = await supabase.rpc('owner_unlock_subscription', {
@@ -189,7 +205,7 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
         await loadUsers(query);
         return;
       }
-      if (!data) {
+      if (!data || typeof data !== 'object') {
         const message = 'owner_unlock_subscription returned no updated subscription.';
         console.error(message);
         setError(message);
@@ -202,6 +218,11 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
         expires_at: string;
         updated_at: string;
       };
+      if (unlocked.status !== 'active' || !unlocked.expires_at) {
+        setError('Supabase did not confirm an active 30-day unlock. Please try again.');
+        await loadUsers(query);
+        return;
+      }
       const syncedNow = await onSyncServerTime();
       if (syncedNow > 0) {
         setLocalOffsetMs(syncedNow - Date.now());
@@ -220,6 +241,8 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
             : user
         )
       );
+      setSuccessMessage(`Unlocked ${profile.email} for 30 days in Supabase.`);
+      void loadUsers(query);
     } catch (err) {
       console.error('owner_unlock_subscription request threw.', err);
       setError(getNetworkErrorMessage(err, 'Could not unlock subscription. Please try again.'));
@@ -352,6 +375,9 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
             </div>
 
             {error && <div role="alert" className="ad-form-error">{error}</div>}
+            {successMessage && !error && (
+              <div role="status" className="ad-form-success">{successMessage}</div>
+            )}
 
             <div style={{ display: 'grid', gap: 10 }}>
               {matches.map((profile) => {
