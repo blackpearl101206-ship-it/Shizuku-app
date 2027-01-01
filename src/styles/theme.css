@@ -2097,16 +2097,17 @@ button:focus-visible {
 }
 
 .sticker-frame {
-  width: 210px;
-  height: 210px;
+  width: min(210px, 100%);
+  aspect-ratio: 9 / 16;
   margin: 0 auto 20px;
-  border-radius: 36px;
+  border-radius: 32px;
   padding: 10px;
   background: var(--bg-glass-subtle);
   border: 1px solid var(--border-glass);
   box-shadow: var(--shadow-float);
   display: grid;
   place-items: center;
+  overflow: hidden;
   animation: stickerFloat 3.4s ease-in-out infinite;
 }
 
@@ -2115,10 +2116,12 @@ button:focus-visible {
   50% { transform: translateY(-8px) rotate(1.5deg); }
 }
 
-.sticker-frame img {
-  width: 186px;
-  height: 186px;
-  object-fit: contain;
+.sticker-frame img,
+.sticker-frame video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 22px;
   display: block;
 }
 

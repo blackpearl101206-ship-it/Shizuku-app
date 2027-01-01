@@ -41,11 +41,16 @@ export const ConclusionPage: React.FC<ConclusionPageProps> = ({
           <span>PAGE {totalPageCount} / {totalPageCount} • CONCLUSION</span>
         </div>
 
-        {/* Short Animated GIF Sticker */}
+        {/* Short Looping MP4 Video */}
         <div className="sticker-frame">
-          <img
-            src="/thank-you-sticker.gif"
-            alt="Animated Thank You celebration sticker"
+          <video
+            src="/thank-you-sticker.mp4"
+            autoPlay
+            loop
+            muted
+            playsInline
+            preload="auto"
+            aria-label="Animated Thank You celebration video"
           />
         </div>
 
