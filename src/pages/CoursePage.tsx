@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { CourseCoverImage } from '../components/CourseCoverImage';
 import { CourseInfo, CourseKey, PageId } from '../types/app';
+import { LESSONS_PER_AD_TRIGGER } from '../utils/lessonAds';
 import { getYouTubeEmbedUrl } from '../utils/youtube';
 
 interface CoursePageProps {
@@ -25,8 +26,11 @@ interface CoursePageProps {
   nextPage: PageId;
   nextLabel: string;
   isCompleted: boolean;
+  watchedLessonIds: string[];
   ownerMode: boolean;
   onToggleComplete: (courseId: CourseKey) => void;
+  onLessonWatched: (courseId: CourseKey, lessonId: string) => void;
+  onToggleLessonWatched: (courseId: CourseKey, lessonId: string) => void;
   onNavigate: (page: PageId) => void;
   onOpenAddVideo: () => void;
   onEditCourse: () => void;
@@ -38,8 +42,11 @@ interface CourseLessonCardProps {
   video: CourseInfo['videos'][number];
   lessonNumber: number;
   isActivePlayer: boolean;
+  isWatched: boolean;
   ownerMode: boolean;
   onActivatePlayer: (lessonId: string) => void;
+  onLessonWatched: (courseId: CourseKey, lessonId: string) => void;
+  onToggleLessonWatched: (courseId: CourseKey, lessonId: string) => void;
   onDeleteOwnerVideo: (courseId: CourseKey, videoRecordId: string) => void;
 }
 
@@ -52,8 +59,11 @@ const CourseLessonCard: React.FC<CourseLessonCardProps> = React.memo(({
   video,
   lessonNumber,
   isActivePlayer,
+  isWatched,
   ownerMode,
   onActivatePlayer,
+  onLessonWatched,
+  onToggleLessonWatched,
   onDeleteOwnerVideo,
 }) => {
   const [copied, setCopied] = useState(false);
@@ -87,6 +97,11 @@ const CourseLessonCard: React.FC<CourseLessonCardProps> = React.memo(({
     summaryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, []);
 
+  const handleVideoEnded = useCallback(() => {
+    onLessonWatched(course.id, video.id);
+    scrollToSummary();
+  }, [course.id, onLessonWatched, scrollToSummary, video.id]);
+
   // Attach postMessage listener only for the single active YouTube iframe.
   useEffect(() => {
     if (!isActivePlayer || video.videoUrl || !embedUrl) return;
@@ -105,7 +120,7 @@ const CourseLessonCard: React.FC<CourseLessonCardProps> = React.memo(({
       try {
         const message: { event?: string; info?: number } = JSON.parse(event.data);
         if (message.event === 'onStateChange' && message.info === 0) {
-          scrollToSummary();
+          handleVideoEnded();
         }
       } catch {
         return;
@@ -114,7 +129,7 @@ const CourseLessonCard: React.FC<CourseLessonCardProps> = React.memo(({
 
     window.addEventListener('message', handlePlayerMessage);
     return () => window.removeEventListener('message', handlePlayerMessage);
-  }, [embedUrl, isActivePlayer, scrollToSummary, video.id, video.videoUrl]);
+  }, [embedUrl, handleVideoEnded, isActivePlayer, video.id, video.videoUrl]);
 
   const handleYouTubeFrameLoad = (event: React.SyntheticEvent<HTMLIFrameElement>) => {
     setIsFrameReady(true);
@@ -162,18 +177,30 @@ const CourseLessonCard: React.FC<CourseLessonCardProps> = React.memo(({
           <span className="lesson-number">Lesson {lessonNumber}</span>
           <h2 className="font-display">{video.title}</h2>
         </div>
-        {ownerMode && (
+        <div className="lesson-card-actions">
           <button
             type="button"
-            className="btn-glass lesson-delete-button"
-            onClick={() => onDeleteOwnerVideo(course.id, video.id)}
-            title={`Delete ${video.title}`}
-            aria-label={`Delete ${video.title}`}
+            className={`btn-glass lesson-watched-btn${isWatched ? ' is-watched' : ''}`}
+            onClick={() => onToggleLessonWatched(course.id, video.id)}
+            aria-pressed={isWatched}
+            title={isWatched ? 'Mark lesson as unwatched' : 'Mark lesson as watched'}
           >
-            <Trash2 size={15} />
-            <span>Delete lesson</span>
+            <CheckCircle2 size={15} />
+            <span>{isWatched ? 'Watched' : 'Mark watched'}</span>
           </button>
-        )}
+          {ownerMode && (
+            <button
+              type="button"
+              className="btn-glass lesson-delete-button"
+              onClick={() => onDeleteOwnerVideo(course.id, video.id)}
+              title={`Delete ${video.title}`}
+              aria-label={`Delete ${video.title}`}
+            >
+              <Trash2 size={15} />
+              <span>Delete lesson</span>
+            </button>
+          )}
+        </div>
       </header>
 
       <div className="lesson-metadata">
@@ -193,7 +220,7 @@ const CourseLessonCard: React.FC<CourseLessonCardProps> = React.memo(({
               playsInline
               preload="metadata"
               onLoadedData={() => setIsFrameReady(true)}
-              onEnded={scrollToSummary}
+              onEnded={handleVideoEnded}
               aria-label={`Lesson ${lessonNumber}: ${video.title}`}
             />
           ) : embedUrl ? (
@@ -352,8 +379,11 @@ export const CoursePage: React.FC<CoursePageProps> = ({
   nextPage,
   nextLabel,
   isCompleted,
+  watchedLessonIds,
   ownerMode,
   onToggleComplete,
+  onLessonWatched,
+  onToggleLessonWatched,
   onNavigate,
   onOpenAddVideo,
   onEditCourse,
@@ -421,6 +451,13 @@ export const CoursePage: React.FC<CoursePageProps> = ({
         .filter((lesson) => lesson.paragraphs.length > 0),
     [course.videos]
   );
+
+  const watchedSet = useMemo(() => new Set(watchedLessonIds), [watchedLessonIds]);
+  const validWatchedCount = useMemo(
+    () => course.videos.filter((video) => watchedSet.has(video.id)).length,
+    [course.videos, watchedSet]
+  );
+  const progressToNextAd = validWatchedCount % LESSONS_PER_AD_TRIGGER;
 
   return (
     <article aria-label={`Page ${course.pageNumber}: ${course.title}`}>
@@ -550,22 +587,27 @@ export const CoursePage: React.FC<CoursePageProps> = ({
         </section>
       )}
 
-      {course.videos.length > 1 && (
+      {course.videos.length > 0 && (
         <nav className="glass-card lesson-nav-strip" aria-label="Jump to lesson">
           <span className="lesson-nav-label">
-            Lessons ({course.videos.length})
+            Lessons ({validWatchedCount}/{course.videos.length} watched
+            {course.videos.length >= LESSONS_PER_AD_TRIGGER
+              ? ` • ${progressToNextAd}/${LESSONS_PER_AD_TRIGGER}`
+              : ''}
+            )
           </span>
           <div className="lesson-nav-pills">
             {course.videos.map((video, index) => {
               const isCurrent = video.id === activeLessonId;
+              const isWatched = watchedSet.has(video.id);
               return (
                 <button
                   key={video.id}
                   type="button"
-                  className={`lesson-nav-pill${isCurrent ? ' is-active' : ''}`}
+                  className={`lesson-nav-pill${isCurrent ? ' is-active' : ''}${isWatched ? ' is-watched' : ''}`}
                   onClick={() => handleActivateLesson(video.id, true)}
                   aria-current={isCurrent ? 'true' : undefined}
-                  title={video.title}
+                  title={`${video.title}${isWatched ? ' (Watched)' : ''}`}
                 >
                   {index + 1}
                 </button>
@@ -584,8 +626,11 @@ export const CoursePage: React.FC<CoursePageProps> = ({
               video={video}
               lessonNumber={index + 1}
               isActivePlayer={video.id === activeLessonId}
+              isWatched={watchedSet.has(video.id)}
               ownerMode={ownerMode}
               onActivatePlayer={handleActivateLesson}
+              onLessonWatched={onLessonWatched}
+              onToggleLessonWatched={onToggleLessonWatched}
               onDeleteOwnerVideo={onDeleteOwnerVideo}
             />
           ))}

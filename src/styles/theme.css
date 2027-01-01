@@ -1069,9 +1069,52 @@ button:focus-visible {
   object-fit: contain;
 }
 
+.owner-ads-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--bg-glass-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.owner-ad-preview-btn {
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  font-size: 0.8rem;
+}
+
+.owner-ads-form {
+  margin-bottom: 18px;
+}
+
+.owner-ads-form-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.owner-ads-form-header h4 {
+  margin: 0;
+  font-size: 0.98rem;
+}
+
 .ad-form-error {
   margin: 0 0 14px;
   color: #f43f5e;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.ad-form-success {
+  margin: 0 0 14px;
+  color: var(--status-success);
   font-size: 0.86rem;
   font-weight: 600;
 }
@@ -1096,8 +1139,28 @@ button:focus-visible {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 0;
+  padding: 10px 8px;
   border-top: 1px solid var(--border-subtle);
+  border-radius: 12px;
+}
+
+.owner-ad-row.is-editing {
+  background: var(--bg-glass-subtle);
+  outline: 1px solid var(--accent-primary);
+}
+
+.owner-ad-order {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: var(--accent-primary);
+  background: var(--bg-glass-subtle);
+  border: 1px solid var(--border-subtle);
 }
 
 .owner-ad-row > img {
@@ -1111,14 +1174,50 @@ button:focus-visible {
   object-fit: contain;
 }
 
+.owner-ad-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.owner-ad-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.86rem;
+}
+
 .owner-ad-url {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 0.82rem;
+  font-size: 0.8rem;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.owner-ad-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.owner-ad-icon-btn {
+  flex: 0 0 auto;
+  padding: 7px 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.owner-ad-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .owner-ad-toggle,
@@ -1126,10 +1225,136 @@ button:focus-visible {
   flex: 0 0 auto;
   padding: 8px 10px;
   font-size: 0.8rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .owner-ad-delete {
   color: #f43f5e;
+}
+
+.lesson-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lesson-watched-btn {
+  padding: 8px 12px;
+  font-size: 0.8rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lesson-watched-btn.is-watched {
+  border-color: var(--status-success);
+  color: var(--status-success);
+}
+
+.lesson-nav-pill.is-watched {
+  border-color: var(--status-success);
+  color: var(--status-success);
+}
+
+.lesson-nav-pill.is-active.is-watched {
+  color: #edf0f2;
+}
+
+.course-ad-backdrop {
+  z-index: 1200;
+}
+
+.course-ad-modal-panel {
+  width: min(560px, 100%);
+  padding: 22px;
+  text-align: center;
+}
+
+.course-ad-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.course-ad-modal-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.course-ad-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--accent-primary);
+}
+
+.course-ad-context {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.course-ad-media-link {
+  display: grid;
+  place-items: center;
+  border-radius: 18px;
+  overflow: hidden;
+  background: var(--bg-glass-subtle);
+  border: 1px solid var(--border-subtle);
+  padding: 8px;
+  margin-bottom: 14px;
+}
+
+.course-ad-media-link img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: min(52vh, 380px);
+  object-fit: contain;
+  border-radius: 12px;
+}
+
+.course-ad-title {
+  margin: 0 0 10px;
+  font-size: 1.15rem;
+}
+
+.course-ad-dots {
+  display: flex;
+  justify-content: center;
+  gap: 7px;
+  margin-bottom: 14px;
+}
+
+.course-ad-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  transition: transform 0.2s ease, background 0.2s ease;
+}
+
+.course-ad-dot.is-active {
+  background: var(--accent-primary);
+  transform: scale(1.25);
+}
+
+.course-ad-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2234,10 +2459,17 @@ button:focus-visible {
   .owner-ad-row {
     flex-wrap: wrap;
   }
-  .owner-ad-url {
-    flex-basis: calc(100% - 90px);
+  .owner-ad-meta {
+    flex-basis: calc(100% - 122px);
   }
-  .owner-ad-toggle {
-    margin-left: auto;
+  .owner-ad-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .owner-studio-tabs {
+    flex-wrap: wrap;
+  }
+  .course-ad-modal-panel {
+    padding: 18px 14px;
   }
 }

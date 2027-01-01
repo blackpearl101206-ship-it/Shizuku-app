@@ -86,6 +86,7 @@ export interface UserSubscription {
 
 export interface OwnerAd {
   id: string;
+  title?: string;
   imageData: string;
   targetLink: string;
   active: boolean;

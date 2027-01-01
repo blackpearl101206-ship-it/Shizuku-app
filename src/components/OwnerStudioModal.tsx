@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Lock, Plus, Search, ShieldCheck, Trash2, Unlock, X } from 'lucide-react';
+import { BookOpen, Lock, Megaphone, Plus, Search, ShieldCheck, Trash2, Unlock, X } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import { CourseInfo } from '../types/app';
+import { CourseInfo, OwnerAd } from '../types/app';
 import { OWNER_EMAIL } from '../utils/constants';
 import { getNetworkErrorMessage } from '../utils/network';
+import { OwnerAdsManager } from './OwnerAdsModal';
 
 interface OwnerUserRow {
   id: string;
@@ -22,10 +23,17 @@ interface OwnerStudioModalProps {
   ownerEmail?: string | null;
   serverClockOffsetMs: number;
   courses: CourseInfo[];
+  ads: OwnerAd[];
   onClose: () => void;
   onSyncServerTime: () => Promise<number>;
   onOpenCourseBuilder: (course?: CourseInfo) => void;
   onDeleteCourse: (course: CourseInfo) => Promise<boolean>;
+  onAddAd: (ad: OwnerAd) => boolean;
+  onUpdateAd: (ad: OwnerAd) => boolean;
+  onToggleAd: (adId: string) => boolean;
+  onMoveAd: (adId: string, direction: 'up' | 'down') => boolean;
+  onDeleteAd: (adId: string) => boolean;
+  onPreviewAds: () => void;
 }
 
 function formatCountdown(expiresAt: string | null, serverNowMs: number): string {
@@ -46,12 +54,19 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
   ownerEmail,
   serverClockOffsetMs,
   courses,
+  ads,
   onClose,
   onSyncServerTime,
   onOpenCourseBuilder,
   onDeleteCourse,
+  onAddAd,
+  onUpdateAd,
+  onToggleAd,
+  onMoveAd,
+  onDeleteAd,
+  onPreviewAds,
 }) => {
-  const [tab, setTab] = useState<'courses' | 'subscriptions'>('courses');
+  const [tab, setTab] = useState<'courses' | 'ads' | 'subscriptions'>('courses');
   const [users, setUsers] = useState<OwnerUserRow[]>([]);
   const [query, setQuery] = useState('');
   const [error, setError] = useState('');
@@ -225,7 +240,7 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
             </div>
             <div>
               <h2>Owner Studio</h2>
-              <p>Manage courses and 30-day subscription access.</p>
+              <p>Manage courses, ads, and 30-day subscription access.</p>
             </div>
           </div>
           <button type="button" className="btn-glass" onClick={onClose} aria-label="Close Owner Studio">
@@ -243,6 +258,16 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
           >
             <BookOpen size={16} />
             <span>Courses</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'ads'}
+            className={tab === 'ads' ? 'is-active' : ''}
+            onClick={() => setTab('ads')}
+          >
+            <Megaphone size={16} />
+            <span>Ads ({ads.filter((ad) => ad.active).length})</span>
           </button>
           <button
             type="button"
@@ -298,6 +323,20 @@ export const OwnerStudioModal: React.FC<OwnerStudioModalProps> = ({
               ))}
             </div>
             {error && <div role="alert" className="ad-form-error">{error}</div>}
+          </div>
+        ) : tab === 'ads' ? (
+          <div className="owner-studio-content">
+            <OwnerAdsManager
+              ownerMode={ownerMode}
+              ads={ads}
+              onAddAd={onAddAd}
+              onUpdateAd={onUpdateAd}
+              onToggleAd={onToggleAd}
+              onMoveAd={onMoveAd}
+              onDeleteAd={onDeleteAd}
+              onPreviewAds={onPreviewAds}
+              resetToken={isOpen && tab === 'ads' ? 1 : 0}
+            />
           </div>
         ) : (
           <div className="owner-studio-content">

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ShieldCheck, WifiOff, X as XIcon } from 'lucide-react';
 import { TelegramButton } from './components/TelegramButton';
 import { AdBanner } from './components/AdBanner';
+import { CourseAdModal } from './components/CourseAdModal';
 import { OwnerAdsModal } from './components/OwnerAdsModal';
 import { OwnerCourseBuilderModal } from './components/OwnerCourseBuilderModal';
 import { OwnerStudioModal } from './components/OwnerStudioModal';
@@ -29,6 +30,15 @@ import {
 import { getTotalPageCount, normalizeSavedCourses } from './utils/coursePages';
 import { isSavedAd, normalizeSavedCourse } from './utils/persistedData';
 import {
+  CourseWatchProgress,
+  EMPTY_COURSE_WATCH_PROGRESS,
+  getActiveOwnerAds,
+  normalizeCourseWatchProgress,
+  recordWatchedLesson,
+  SafeActiveAd,
+  toggleWatchedLesson,
+} from './utils/lessonAds';
+import {
   readCachedAppContent,
   readCachedSubscription,
   writeCachedAppContent,
@@ -53,7 +63,30 @@ const STORAGE_KEYS = {
   DELETED_VIDEOS: 'aetheris_deleted_videos_v1',
   DELETED_COURSES: 'aetheris_deleted_courses_v1',
   COMPLETED: 'aetheris_completed_v1',
+  WATCHED_LESSONS: 'aetheris_watched_lessons_v1',
 };
+
+type WatchProgressMap = Record<string, CourseWatchProgress>;
+
+function loadWatchProgressMap(): WatchProgressMap {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.WATCHED_LESSONS);
+    const parsed: unknown = raw ? JSON.parse(raw) : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: WatchProgressMap = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      result[key] = normalizeCourseWatchProgress(value);
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function getWatchProgressKey(userEmail: string | undefined, courseId: CourseKey): string {
+  const emailKey = (userEmail ?? 'guest').toLowerCase().trim() || 'guest';
+  return `${emailKey}::${courseId}`;
+}
 
 type OwnerVideosMap = Partial<Record<CourseKey, CourseVideo[]>>;
 
@@ -185,6 +218,13 @@ export function App() {
   const [savedCourses, setSavedCourses] = useState<CourseInfo[]>(loadSavedCourses);
 
   const [ownerAds, setOwnerAds] = useState<OwnerAd[]>(loadOwnerAds);
+  const [watchProgressMap, setWatchProgressMap] = useState<WatchProgressMap>(loadWatchProgressMap);
+  const [adPopupState, setAdPopupState] = useState<{
+    isOpen: boolean;
+    ads: SafeActiveAd[];
+    courseTitle?: string;
+    isPreview?: boolean;
+  }>({ isOpen: false, ads: [] });
 
   const [deletedVideoKeys, setDeletedVideoKeys] = useState<string[]>(() => {
     try {
@@ -756,6 +796,17 @@ export function App() {
       JSON.stringify(deletedCourseIds)
     );
   }, [deletedCourseIds]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.WATCHED_LESSONS,
+        JSON.stringify(watchProgressMap)
+      );
+    } catch {
+      // Ignore storage quota errors for watch progress mirror.
+    }
+  }, [watchProgressMap]);
 
   const handleToggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'light' ? 'night' : 'light'));
@@ -1373,6 +1424,13 @@ export function App() {
     return persistOwnerAds([...ownerAds, ad]);
   }, [ownerAds, ownerMode, persistOwnerAds]);
 
+  const handleUpdateOwnerAd = useCallback((updatedAd: OwnerAd) => {
+    if (!ownerMode) return false;
+    return persistOwnerAds(
+      ownerAds.map((ad) => (ad.id === updatedAd.id ? updatedAd : ad))
+    );
+  }, [ownerAds, ownerMode, persistOwnerAds]);
+
   const handleToggleOwnerAd = useCallback((adId: string) => {
     if (!ownerMode) return false;
     return persistOwnerAds(
@@ -1380,10 +1438,77 @@ export function App() {
     );
   }, [ownerAds, ownerMode, persistOwnerAds]);
 
+  const handleMoveOwnerAd = useCallback((adId: string, direction: 'up' | 'down') => {
+    if (!ownerMode) return false;
+    const index = ownerAds.findIndex((ad) => ad.id === adId);
+    if (index === -1) return false;
+    const targetIndex = direction === 'up' ? index - 1 : index + 1;
+    if (targetIndex < 0 || targetIndex >= ownerAds.length) return false;
+    const nextAds = [...ownerAds];
+    const [moved] = nextAds.splice(index, 1);
+    nextAds.splice(targetIndex, 0, moved);
+    return persistOwnerAds(nextAds);
+  }, [ownerAds, ownerMode, persistOwnerAds]);
+
   const handleDeleteOwnerAd = useCallback((adId: string) => {
     if (!ownerMode) return false;
     return persistOwnerAds(ownerAds.filter((ad) => ad.id !== adId));
   }, [ownerAds, ownerMode, persistOwnerAds]);
+
+  const activeOwnerAds = useMemo(() => getActiveOwnerAds(ownerAds), [ownerAds]);
+
+  const handlePreviewOwnerAds = useCallback(() => {
+    if (activeOwnerAds.length === 0) return;
+    setAdPopupState({
+      isOpen: true,
+      ads: activeOwnerAds,
+      isPreview: true,
+    });
+  }, [activeOwnerAds]);
+
+  const handleLessonWatchedUpdate = useCallback(
+    (courseId: CourseKey, lessonId: string, toggle: boolean) => {
+      const progressKey = getWatchProgressKey(user?.gmail, courseId);
+      const canShowAds = !ownerMode && activeOwnerAds.length > 0;
+      setWatchProgressMap((prev) => {
+        const current = prev[progressKey] ?? EMPTY_COURSE_WATCH_PROGRESS;
+        const result = toggle
+          ? toggleWatchedLesson(current, lessonId, canShowAds)
+          : recordWatchedLesson(current, lessonId, canShowAds);
+        if (result.shouldShowAds) {
+          const courseTitle = savedCourses.find((c) => c.id === courseId)?.title
+            ?? DEFAULT_COURSES.find((c) => c.id === courseId)?.title;
+          window.setTimeout(() => {
+            setAdPopupState({
+              isOpen: true,
+              ads: activeOwnerAds,
+              courseTitle,
+              isPreview: false,
+            });
+          }, 0);
+        }
+        return {
+          ...prev,
+          [progressKey]: result.nextProgress,
+        };
+      });
+    },
+    [activeOwnerAds, ownerMode, savedCourses, user?.gmail]
+  );
+
+  const handleLessonWatched = useCallback(
+    (courseId: CourseKey, lessonId: string) => {
+      handleLessonWatchedUpdate(courseId, lessonId, false);
+    },
+    [handleLessonWatchedUpdate]
+  );
+
+  const handleToggleLessonWatched = useCallback(
+    (courseId: CourseKey, lessonId: string) => {
+      handleLessonWatchedUpdate(courseId, lessonId, true);
+    },
+    [handleLessonWatchedUpdate]
+  );
 
   const activeCourse = courses.find((c) => c.id === currentPage) ?? null;
   const defaultModalCourseId: CourseKey = activeCourse ? activeCourse.id : 'html';
@@ -1480,6 +1605,9 @@ export function App() {
           ? `Page ${totalPageCount}: Conclusion`
           : `Next: ${courses.find((c) => c.id === nextPage)?.title ?? 'Next'}`;
 
+      const activeWatchKey = getWatchProgressKey(user.gmail, activeCourse.id);
+      const watchedLessonIds = watchProgressMap[activeWatchKey]?.watchedLessonIds ?? [];
+
       return (
         <CoursePage
           course={activeCourse}
@@ -1488,8 +1616,11 @@ export function App() {
           nextPage={nextPage}
           nextLabel={nextLabel}
           isCompleted={completedCourses.includes(activeCourse.id)}
+          watchedLessonIds={watchedLessonIds}
           ownerMode={ownerMode}
           onToggleComplete={handleToggleComplete}
+          onLessonWatched={handleLessonWatched}
+          onToggleLessonWatched={handleToggleLessonWatched}
           onNavigate={(p) => setCurrentPage(p)}
           onOpenAddVideo={handleRequestAddVideo}
           onEditCourse={() => handleOpenCourseBuilder(activeCourse)}
@@ -1576,6 +1707,7 @@ export function App() {
         ownerEmail={user?.gmail ?? null}
         serverClockOffsetMs={serverClockOffsetMs}
         courses={courses}
+        ads={ownerAds}
         onClose={() => {
           setIsOwnerStudioOpen(false);
           setOwnerMode(false);
@@ -1583,6 +1715,12 @@ export function App() {
         onSyncServerTime={syncServerTime}
         onOpenCourseBuilder={(course) => handleOpenCourseBuilder(course ?? null)}
         onDeleteCourse={handleDeleteCourse}
+        onAddAd={handleAddOwnerAd}
+        onUpdateAd={handleUpdateOwnerAd}
+        onToggleAd={handleToggleOwnerAd}
+        onMoveAd={handleMoveOwnerAd}
+        onDeleteAd={handleDeleteOwnerAd}
+        onPreviewAds={handlePreviewOwnerAds}
       />
 
       <OwnerVideoModal
@@ -1600,8 +1738,19 @@ export function App() {
         ads={ownerAds}
         onClose={() => setIsAdManagerOpen(false)}
         onAddAd={handleAddOwnerAd}
+        onUpdateAd={handleUpdateOwnerAd}
         onToggleAd={handleToggleOwnerAd}
+        onMoveAd={handleMoveOwnerAd}
         onDeleteAd={handleDeleteOwnerAd}
+        onPreviewAds={handlePreviewOwnerAds}
+      />
+
+      <CourseAdModal
+        isOpen={adPopupState.isOpen}
+        ads={adPopupState.ads}
+        courseTitle={adPopupState.courseTitle}
+        isPreview={adPopupState.isPreview}
+        onClose={() => setAdPopupState({ isOpen: false, ads: [] })}
       />
 
       <OwnerCourseBuilderModal

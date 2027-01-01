@@ -266,6 +266,7 @@ export function isSavedAd(value: unknown): value is OwnerAd {
   return Boolean(
     ad &&
       typeof ad.id === 'string' &&
+      (ad.title === undefined || ad.title === null || typeof ad.title === 'string') &&
       typeof ad.imageData === 'string' &&
       ad.imageData.startsWith('data:image/') &&
       typeof ad.targetLink === 'string' &&
